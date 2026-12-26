@@ -1297,6 +1297,12 @@ static ast_expr_t parser_binary(module_t *m, ast_expr_t left) {
     return result;
 }
 
+// at the '>' of <...>: what comes after type arguments, <...>{ or <...>( or <...>.
+static bool parser_type_args_follow(module_t *m) {
+    return parser_next_is(m, 1, TOKEN_LEFT_CURLY) || parser_next_is(m, 1, TOKEN_LEFT_PAREN) ||
+           parser_next_is(m, 1, TOKEN_DOT);
+}
+
 static bool parser_left_angle_is_type_args(module_t *m, ast_expr_t left) {
     linked_node *temp = m->p_cursor.current;
     linked_node *current = temp;
@@ -1340,7 +1346,7 @@ static bool parser_left_angle_is_type_args(module_t *m, ast_expr_t left) {
     // a < T,
     // a < T>
     if (parser_is(m, TOKEN_RIGHT_ANGLE)) {
-        result = true;
+        result = parser_type_args_follow(m); // not a < b >> 2
         goto RET;
     }
 
@@ -1361,14 +1367,7 @@ static bool parser_left_angle_is_type_args(module_t *m, ast_expr_t left) {
             goto RET;
         }
 
-        if (!parser_next_is(m, 1, TOKEN_LEFT_CURLY) && !parser_next_is(m, 1, TOKEN_LEFT_PAREN) && !parser_next_is(
-                m, 1, TOKEN_DOT)) {
-            result = false;
-            goto RET;
-        }
-
-        // <...>{ or <...>( or <...>.
-        result = true;
+        result = parser_type_args_follow(m);
         goto RET;
     }
 
