@@ -182,6 +182,17 @@ typedef struct {
 } lir_stack_t;
 
 /**
+ * What part of a vec an access is to, for ssa_opt reuse_values: no store of an element (or of a field of one) writes a
+ * header, so the length and the data of a vec stay known over it
+ */
+typedef enum {
+    LIR_VEC_NONE = 0, // not known
+    LIR_VEC_DATA, // the data pointer of a header
+    LIR_VEC_LENGTH, // the length of a header
+    LIR_VEC_ELEMENT, // a scalar element, or a scalar field of an element
+} lir_vec_part;
+
+/**
  * 如果是地址之间的移动操作直接使用 var 即可，indirect_addr_t 对应 native 中的 indirect_addr
  * var t1 = [] =>  call new_array -> t1
  * t1[0] = 24 => mov 24 -> indirect_addr(t1, 0)
@@ -193,6 +204,7 @@ typedef struct {
 
     lir_operand_t *index; // var or reg
     int scale; // 1, 2, 4, 8
+    uint8_t vec_part; // lir_vec_part
 } lir_indirect_addr_t;
 
 typedef struct {
@@ -620,6 +632,7 @@ static inline lir_operand_t *lir_operand_copy(lir_operand_t *operand) {
         new_addr->offset = addr->offset;
         new_addr->type = addr->type;
         new_addr->scale = addr->scale;
+        new_addr->vec_part = addr->vec_part;
         new_addr->index = lir_operand_copy(addr->index);
         new_operand->value = new_addr;
         return new_operand;

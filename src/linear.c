@@ -304,6 +304,14 @@ linear_inline_arr_element_addr(module_t *m, lir_operand_t *arr_target, lir_opera
     return linear_element(m, arr_target, index_target, arr_type.array->element_type.storage_size, mem_type);
 }
 
+// the memory operand o is to this part of a vec
+static lir_operand_t *vec_part_operand(lir_operand_t *o, lir_vec_part part) {
+    if (o->assert_type == LIR_OPERAND_INDIRECT_ADDR) {
+        ((lir_indirect_addr_t *) o->value)->vec_part = part;
+    }
+    return o;
+}
+
 static lir_operand_t *
 linear_inline_vec_element_addr_no_check(module_t *m, lir_operand_t *vec_target, lir_operand_t *index_target,
                                         type_t vec_element_type, type_t *mem_type) {
@@ -326,14 +334,16 @@ linear_inline_vec_element_addr_no_check(module_t *m, lir_operand_t *vec_target, 
 
     // get vec length
     lir_operand_t *length_target = temp_var_operand(m, type_kind_new(TYPE_INT));
-    lir_operand_t *length_src = indirect_addr_operand(m, type_kind_new(TYPE_INT), vec_target,
-                                                      offsetof(n_vec_t, length));
+    lir_operand_t *length_src = vec_part_operand(
+            indirect_addr_operand(m, type_kind_new(TYPE_INT), vec_target, offsetof(n_vec_t, length)), LIR_VEC_LENGTH);
     OP_PUSH(lir_op_move(length_target, length_src));
 
     lir_operand_t *data_ptr = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
-    lir_operand_t *data_src = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), vec_target, offsetof(n_vec_t, data));
+    lir_operand_t *data_src = vec_part_operand(
+            indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), vec_target, offsetof(n_vec_t, data)), LIR_VEC_DATA);
     OP_PUSH(lir_op_move(data_ptr, data_src));
-    return linear_element(m, data_ptr, index_target, vec_element_type.storage_size, mem_type);
+    lir_operand_t *element = linear_element(m, data_ptr, index_target, vec_element_type.storage_size, mem_type);
+    return mem_type ? vec_part_operand(element, LIR_VEC_ELEMENT) : element;
 }
 
 
@@ -359,8 +369,8 @@ linear_inline_vec_element_addr(module_t *m, lir_operand_t *vec_target, lir_opera
 
     // get vec length
     lir_operand_t *length_target = temp_var_operand(m, type_kind_new(TYPE_INT));
-    lir_operand_t *length_src = indirect_addr_operand(m, type_kind_new(TYPE_INT), vec_target,
-                                                      offsetof(n_vec_t, length));
+    lir_operand_t *length_src = vec_part_operand(
+            indirect_addr_operand(m, type_kind_new(TYPE_INT), vec_target, offsetof(n_vec_t, length)), LIR_VEC_LENGTH);
     OP_PUSH(lir_op_move(length_target, length_src));
 
     // index < length (unsigned, a negative index is out too) goes on
@@ -372,9 +382,11 @@ linear_inline_vec_element_addr(module_t *m, lir_operand_t *vec_target, lir_opera
     OP_PUSH(lir_op_label(end_label_ident, true));
 
     lir_operand_t *data_ptr = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
-    lir_operand_t *data_src = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), vec_target, offsetof(n_vec_t, data));
+    lir_operand_t *data_src = vec_part_operand(
+            indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), vec_target, offsetof(n_vec_t, data)), LIR_VEC_DATA);
     OP_PUSH(lir_op_move(data_ptr, data_src));
-    return linear_element(m, data_ptr, index_target, vec_element_type.storage_size, mem_type);
+    lir_operand_t *element = linear_element(m, data_ptr, index_target, vec_element_type.storage_size, mem_type);
+    return mem_type ? vec_part_operand(element, LIR_VEC_ELEMENT) : element;
 }
 
 static lir_operand_t *linear_unary(module_t *m, ast_expr_t expr, lir_operand_t *target);
@@ -1370,6 +1382,21 @@ static ast_expr_t *linear_list_part(void *of, int i, type_t *t) {
 }
 
 /**
+ * The header of the vec an access indexes. `(*p)[i]` takes the address p holds: *p by itself is a copy of the header,
+ * and one made before the index and the value are, which may push to the vec
+ */
+static lir_operand_t *linear_vec_place(module_t *m, ast_expr_t left) {
+    if (left.assert_type != AST_EXPR_UNARY || ((ast_unary_expr_t *) left.value)->op != AST_OP_IA ||
+        left.type.storage_kind != STORAGE_KIND_IND) {
+        return linear_expr(m, left, NULL);
+    }
+    lir_operand_t *ptr = linear_expr(m, ((ast_unary_expr_t *) left.value)->operand, NULL);
+    lir_operand_t *vec = temp_var_operand(m, left.type);
+    OP_PUSH(lir_op_move(vec, ptr));
+    return vec;
+}
+
+/**
  * - 一旦将 addr 地址暴露出来，如果在 linear_expr 中存在 list push 操作就会造成 list.data 整体迁移，导致 addr 地址失效
  * - 应该总是优先编译右值，然后将右值 move 到左值中，避免出现 addr grow 的问题
  * @param m
@@ -1377,7 +1404,7 @@ static ast_expr_t *linear_list_part(void *of, int i, type_t *t) {
  */
 static void linear_vec_assign(module_t *m, ast_assign_stmt_t *stmt) {
     ast_vec_access_t *vec_access = stmt->left.value;
-    lir_operand_t *vec_target = linear_expr(m, vec_access->left, NULL);
+    lir_operand_t *vec_target = linear_vec_place(m, vec_access->left);
     lir_operand_t *index_target = linear_expr(m, vec_access->index, NULL);
     type_t vec_element_type = vec_access->element_type;
     lir_operand_t *src = linear_expr(m, stmt->right, NULL);
@@ -1499,6 +1526,14 @@ static void linear_map_assign(module_t *m, ast_assign_stmt_t *stmt) {
     }
 }
 
+// an element of a vec, or a struct field inside one
+static bool expr_in_vec(ast_expr_t *e) {
+    while (e->assert_type == AST_EXPR_STRUCT_SELECT && e->type.kind == TYPE_STRUCT) {
+        e = &((ast_struct_select_t *) e->value)->instance;
+    }
+    return e->assert_type == AST_EXPR_VEC_ACCESS && e->type.kind == TYPE_STRUCT;
+}
+
 static void linear_struct_assign(module_t *m, ast_assign_stmt_t *stmt) {
     ast_struct_select_t *struct_access = stmt->left.value;
     type_t type_struct;
@@ -1525,6 +1560,9 @@ static void linear_struct_assign(module_t *m, ast_assign_stmt_t *stmt) {
     // 当然没 lea 的另外一个原因是，其会产生一个新的变量指向 struct instance 对应的内存区域, 在编译 stmt->right 时
     // 如果 stmt->right 是一个 arr/struct 这样的在内存中分配的区域，那么 linear 的返回值
     lir_operand_t *dst_slot = indirect_addr_operand(m, stmt->left.type, struct_target, offset);
+    if (stmt->left.type.storage_kind == STORAGE_KIND_DIR && expr_in_vec(&struct_access->instance)) {
+        vec_part_operand(dst_slot, LIR_VEC_ELEMENT);
+    }
 
     // TODO stmt->right.type.in_heap? handle
     if (linear_need_barrier_ptr(m, stmt->left.type)) {
@@ -2877,7 +2915,7 @@ static lir_operand_t *linear_vec_access(module_t *m, ast_expr_t expr, lir_operan
     ast_vec_access_t *ast = expr.value;
     char *catch_label = linear_take_catch_panic(m);
 
-    lir_operand_t *vec_target = linear_expr(m, ast->left, NULL);
+    lir_operand_t *vec_target = linear_vec_place(m, ast->left);
     lir_operand_t *index_target = linear_expr(m, ast->index, NULL);
 
     bool direct = expr.type.storage_kind != STORAGE_KIND_IND;
@@ -3214,6 +3252,9 @@ static lir_operand_t *linear_struct_select(module_t *m, ast_expr_t expr, lir_ope
     // 先找到存放地址(可以用 indirect addr 算出来, 也可以直接用加法算出来？)
     // 总之先找到存放数据的 addr(这里直接计算出了)
     lir_operand_t *src = indirect_addr_operand(m, expr.type, struct_target, offset);
+    if (expr.type.storage_kind == STORAGE_KIND_DIR && expr_in_vec(&ast->instance)) {
+        vec_part_operand(src, LIR_VEC_ELEMENT);
+    }
 
     if (expr.type.storage_kind == STORAGE_KIND_IND) {
         src = lea_operand_pointer(m, src);
