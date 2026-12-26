@@ -499,7 +499,8 @@ static void coalesce_def_moves(closure_t *c) {
                 table_count(uses, ((lir_var_t *) move->first->ref_var)->ident) != 1) {
                 continue;
             }
-            // back to the def, through ops that leave the target alone
+            // back to the def, through ops that leave the target alone and do not read the source either: a read of a
+            // part of a split var goes by the name of the whole one, which uses does not count
             linked_node *d = n->prev;
             while (d && d->value) {
                 lir_op_t *op = d->value;
@@ -508,7 +509,7 @@ static void coalesce_def_moves(closure_t *c) {
                     break;
                 }
                 if (op->code == LIR_OPCODE_LABEL || lir_op_call(op) || op->code == LIR_OPCODE_SAFEPOINT ||
-                    op->code == LIR_OPCODE_CALL || op_touches_reg(op, to)) {
+                    op->code == LIR_OPCODE_CALL || op_touches_reg(op, to) || op_touches_reg(op, from)) {
                     d = NULL;
                     break;
                 }
