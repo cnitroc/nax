@@ -267,7 +267,8 @@ static linked_t *arm64_lower_params(closure_t *c, slice_t *param_vars) {
                 linked_push(result, lir_op_move(dst_param, src)); // dst_param def
             } else {
                 assert(param_type.storage_kind == STORAGE_KIND_IND);
-                assert(param_type.storage_size <= 16 && param_type.storage_size > 8);
+                // over 16 bytes only as the 3 or 4 doubles of an HFA past v7, all else of that size goes by pointer
+                assert(param_type.storage_size > 8);
 
                 lir_operand_t *src_ref = lower_temp_var_operand(c, result, type_kind_new(TYPE_ANYPTR));
                 linked_push(result, lir_op_lea(src_ref, src));
@@ -448,8 +449,8 @@ linked_t *arm64_lower_call(closure_t *c, lir_op_t *op) {
         if ((arg_item_pos & 1) || (size <= 8)) {
             linked_push(result, lir_op_move(dst, arg_operand));
         } else {
-            // struct or arr 但是数据小于 8
-            assert(size <= 16 && size > 8);
+            // a struct over 8 bytes, over 16 only as the 3 or 4 doubles of an HFA past v7
+            assert(size > 8);
             lir_operand_t *dst_ref = lower_temp_var_operand(c, result, type_kind_new(TYPE_ANYPTR));
             linked_push(result, lir_op_lea(dst_ref, dst));
 
