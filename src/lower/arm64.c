@@ -89,12 +89,15 @@ static linked_t *arm64_lower_imm(closure_t *c, lir_op_t *op, linked_t *symbol_op
             lir_operand_t *local_var_operand = table_get(c->local_imm_table, key);
             if (local_var_operand == NULL) {
                 local_var_operand = temp_var_operand(c->module, type_kind_new(imm->kind));
-                imm->uint_value = arm64_fmov_double_to_imm8(imm->f64_value);
-                lir_operand_t *new_imm_operand = lir_reset_operand(imm_operand, LIR_FLAG_FIRST);
+                // an imm of its own: another op may hold this one, and wants the value
+                lir_imm_t *imm8 = NEW(lir_imm_t);
+                *imm8 = *imm;
+                imm8->uint_value = arm64_fmov_double_to_imm8(imm->f64_value);
+                lir_operand_t *new_imm_operand = lir_reset_operand(operand_new(LIR_OPERAND_IMM, imm8), LIR_FLAG_FIRST);
 
                 lir_var_t *var = local_var_operand->value; // def
                 var->flag |= FLAG(LIR_FLAG_CONST);
-                var->imm_value.uint_value = imm->uint_value; // origin value
+                var->imm_value.uint_value = imm8->uint_value;
 
                 // 创建 remat_ops 模板 (FMOV imm8)
                 linked_t *remat_ops = linked_new();
