@@ -1564,6 +1564,7 @@ elf_context_t *elf_context_new(char *output, uint8_t type) {
     ctx->symtab_hash = table_new();
     /* create standard sections */
     ctx->text_section = elf_section_new(ctx, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR);
+    ctx->text_section->sh_addralign = 16; // some loops and fns are aligned to it, see amd64_align_loops
     ctx->data_section = elf_section_new(ctx, ".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE);
     // pe 需要特殊处理
     ctx->rodata_section = elf_section_new(ctx, ".data.ro", SHT_PROGBITS, ctx->shf_RELRO);

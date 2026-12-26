@@ -1330,6 +1330,15 @@ static coff_writer_status_t coff_amd64_emit_raw(
     return COFF_WRITER_OK;
 }
 
+static coff_writer_status_t coff_amd64_emit_align(coff_amd64_context_t *context, uint64_t *closure_size) {
+    uint64_t count = 0;
+    uint8_t *bytes = amd64_align_nops(coff_section_size(context->text), &count);
+    uint32_t offset = 0U;
+    coff_writer_status_t status = coff_section_append(context->text, bytes, count, 1U, &offset);
+    *closure_size += count;
+    return status == COFF_WRITER_OK ? status : coff_amd64_writer_status(context, status);
+}
+
 static coff_writer_status_t coff_amd64_emit_text(
         coff_amd64_context_t *context) {
     table_t *label_offsets = table_new(); // label -> uint64_t*, its offset in .text
@@ -1340,12 +1349,19 @@ static coff_writer_status_t coff_amd64_emit_text(
                 coff_amd64_find_unwind_plan(context, closure->linkident);
         uint64_t closure_size = 0U;
         closure->text_count = 0U;
+        if (closure->aligned) {
+            uint64_t outside = 0U;
+            coff_writer_status_t status = coff_amd64_emit_align(context, &outside);
+            if (status != COFF_WRITER_OK) return status;
+        }
         for (int j = 0; j < closure->asm_operations->count; j++) {
             amd64_asm_inst_t *operation =
                     closure->asm_operations->take[j];
             coff_writer_status_t status;
             if (operation->raw) {
                 status = coff_amd64_emit_raw(context, operation, &closure_size, raw_fixups);
+            } else if (strcmp(operation->name, "align") == 0) {
+                status = coff_amd64_emit_align(context, &closure_size);
             } else if (coff_amd64_is_label(operation->name)) {
                 asm_symbol_t *symbol = operation->operands[0]->value;
                 uint64_t *offset = NEW(uint64_t);

@@ -253,6 +253,10 @@ static inline void amd64_short_jumps(closure_t *c) {
         if (str_equal(op->name, "label")) {
             continue;
         }
+        if (str_equal(op->name, "align")) {
+            size[j] = AMD64_ALIGN - 1;
+            continue;
+        }
         amd64_asm_operand_t *symbol = extract_symbol_operand(op);
         if (symbol && amd64_is_call_op(op->name)) {
             size[j] = 5;
@@ -568,6 +572,17 @@ elf_amd64_relocate(elf_context_t *ctx, Elf64_Rela *rel, int type, uint8_t *ptr, 
     }
 }
 
+// pads the text of c, which ends at offset
+static inline uint64_t amd64_align_after(closure_t *c, uint64_t offset) {
+    amd64_asm_inst_t *align = NEW(amd64_asm_inst_t);
+    align->name = "align";
+    amd64_build_temp_t *temp = build_temp_new(align);
+    *temp->offset = offset;
+    temp->raw_bytes = amd64_align_nops(offset, &temp->raw_count);
+    slice_push(c->asm_build_temps, temp);
+    return temp->raw_count;
+}
+
 /**
  * 两次遍历汇编
  * @param ctx
@@ -587,6 +602,10 @@ static inline void elf_amd64_operation_encodings(elf_context_t *ctx, module_t *m
 
         uint64_t fn_offset = 0;
         amd64_short_jumps(c);
+        if (c->aligned && i > 0) {
+            // the bytes belong to the function before
+            section_offset += amd64_align_after(m->closures->take[i - 1], section_offset);
+        }
 
         for (int j = 0; j < c->asm_operations->count; ++j) {
             amd64_asm_inst_t *operation = c->asm_operations->take[j];
@@ -600,6 +619,12 @@ static inline void elf_amd64_operation_encodings(elf_context_t *ctx, module_t *m
                 // label offset 0 fixes the length, one that takes a label is encoded again below
                 temp->raw_bytes = macro_encode(operation->raw, 0, &temp->raw_count);
                 temp->rel_symbol = lir_op_raw_label(operation->raw);
+                section_offset += temp->raw_count;
+                fn_offset += temp->raw_count;
+                continue;
+            }
+            if (str_equal(operation->name, "align")) {
+                temp->raw_bytes = amd64_align_nops(section_offset, &temp->raw_count);
                 section_offset += temp->raw_count;
                 fn_offset += temp->raw_count;
                 continue;
@@ -825,6 +850,10 @@ static void mach_amd64_operation_encodings(mach_context_t *ctx, slice_t *closure
         closure_t *c = closures->take[i];
         uint64_t fn_offset = 0;
         amd64_short_jumps(c);
+        if (c->aligned && i > 0) {
+            // the bytes belong to the function before
+            section_offset += amd64_align_after(closures->take[i - 1], section_offset);
+        }
 
         for (int j = 0; j < c->asm_operations->count; ++j) {
             amd64_asm_inst_t *operation = c->asm_operations->take[j];
@@ -838,6 +867,12 @@ static void mach_amd64_operation_encodings(mach_context_t *ctx, slice_t *closure
                 // label offset 0 fixes the length, one that takes a label is encoded again below
                 temp->raw_bytes = macro_encode(operation->raw, 0, &temp->raw_count);
                 temp->rel_symbol = lir_op_raw_label(operation->raw);
+                section_offset += temp->raw_count;
+                fn_offset += temp->raw_count;
+                continue;
+            }
+            if (str_equal(operation->name, "align")) {
+                temp->raw_bytes = amd64_align_nops(section_offset, &temp->raw_count);
                 section_offset += temp->raw_count;
                 fn_offset += temp->raw_count;
                 continue;

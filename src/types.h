@@ -722,6 +722,7 @@ typedef struct closure_t {
     int reg_taken_count;
     int64_t lend_slot; // a cell per scratch where a lent register waits, 0 until a lend needs it
     bool lend_missing; // a lend found no lend_slot, native generates the function again with one
+    bool aligned; // holds an "align": the fn starts at 16 bytes itself (amd64)
     bool frameless; // a leaf that touches no stack: no fp/lr frame is made (arm64)
     basic_block_t *scratch_block;
     lir_op_t *scratch_op;

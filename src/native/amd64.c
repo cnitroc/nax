@@ -355,6 +355,27 @@ static slice_t *amd64_native_mov(closure_t *c, lir_op_t *op) {
         return operations;
     }
 
+    // a byte or a word goes into the whole register: a write of its low part waits for what the register held before
+    if (!c->fndef->is_asm && op->output->assert_type == LIR_OPERAND_REG && output->size < DWORD &&
+        !str_equal(((reg_t *) output->value)->name, "ah") && !asm_operand_equal(output, first)) {
+        amd64_asm_operand_t *whole = AMD64_REG(reg_select(((reg_t *) output->value)->index, TYPE_UINT32));
+        if (op->first->assert_type == LIR_OPERAND_IMM) {
+            uint64_t mask = output->size == BYTE ? UINT8_MAX : UINT16_MAX;
+            lir_imm_t *imm = op->first->value;
+            slice_push(operations, AMD64_INST("mov", whole, AMD64_UINT32(imm->uint_value & mask)));
+            return operations;
+        }
+        if (op->first->assert_type != LIR_OPERAND_REG) {
+            slice_push(operations, AMD64_INST("movzx", whole, first));
+            return operations;
+        }
+        if (!str_equal(((reg_t *) first->value)->name, "ah")) {
+            slice_push(operations, AMD64_INST("mov", whole, AMD64_REG(reg_select(((reg_t *) first->value)->index,
+                                                                                 TYPE_UINT32))));
+            return operations;
+        }
+    }
+
     asm_mov(operations, op, output, first);
     return operations;
 }
@@ -1114,6 +1135,19 @@ static slice_t *amd64_native_zext(closure_t *c, lir_op_t *op) {
 }
 
 
+// o is the integer register reg, or memory at an address it makes
+static bool amd64_names_reg(lir_operand_t *o, reg_t *reg) {
+    if (o->assert_type == LIR_OPERAND_REG) {
+        reg_t *r = o->value;
+        return (r->flag & FLAG(LIR_FLAG_ALLOC_INT)) && r->index == reg->index;
+    }
+    if (o->assert_type == LIR_OPERAND_INDIRECT_ADDR) {
+        lir_indirect_addr_t *addr = o->value;
+        return (addr->base && amd64_names_reg(addr->base, reg)) || (addr->index && amd64_names_reg(addr->index, reg));
+    }
+    return false;
+}
+
 // result = foo > bar
 // lir GT foo,bar => result // foo GT bar // foo > bar // foo - bar > 0
 //  foo(dst) - bar(src)
@@ -1126,6 +1160,13 @@ static slice_t *amd64_native_scc(closure_t *c, lir_op_t *op) {
     amd64_asm_operand_t *second = lir_operand_trans_amd64(c, op, op->second);
     amd64_asm_operand_t *result = lir_operand_trans_amd64(c, op, op->output);
     assert(result->size == BYTE);
+
+    // setcc writes a byte: the register is cleared first, not to wait for what it held before
+    reg_t *out = op->output->assert_type == LIR_OPERAND_REG ? op->output->value : NULL;
+    if (out && !c->fndef->is_asm && !amd64_names_reg(op->first, out) && !amd64_names_reg(op->second, out)) {
+        amd64_asm_operand_t *whole = AMD64_REG(reg_select(out->index, TYPE_UINT32));
+        slice_push(operations, AMD64_INST("xor", whole, whole));
+    }
 
     // cmp dst, src 也就是 dst - src 的结果
     slice_push(operations, AMD64_INST("cmp", first, amd64_alu_imm(first, second)));
@@ -2042,6 +2083,112 @@ static void amd64_shorten(closure_t *c) {
     }
 }
 
+static bool amd64_same_reg(amd64_asm_operand_t *a, amd64_asm_operand_t *b) {
+    return a->type == AMD64_ASM_OPERAND_TYPE_REG && b->type == AMD64_ASM_OPERAND_TYPE_REG &&
+           ((reg_t *) a->value)->index == ((reg_t *) b->value)->index;
+}
+
+/**
+ * mov a, b; add a, x -> lea a, [b + x], and so for inc, dec and a sub of a constant: one instruction and no move. The
+ * flags an add leaves are read by nothing, a compare makes its own
+ */
+static void amd64_fuse_adds(closure_t *c) {
+    slice_t *out = slice_capacity_new(c->asm_operations->count);
+    for (int i = 0; i < c->asm_operations->count; ++i) {
+        amd64_asm_inst_t *a = c->asm_operations->take[i];
+        amd64_asm_inst_t *b = i + 1 < c->asm_operations->count ? c->asm_operations->take[i + 1] : NULL;
+        slice_push(out, a);
+        if (!b || a->raw || b->raw || !str_equal(a->name, "mov") || a->count != 2 || !amd64_plain_reg(a->operands[0]) ||
+            !amd64_plain_reg(a->operands[1]) || b->count < 1 || !amd64_same_reg(a->operands[0], b->operands[0]) ||
+            b->operands[0]->size != a->operands[0]->size || amd64_same_reg(a->operands[0], a->operands[1])) {
+            continue;
+        }
+        reg_t *from = reg_select(((reg_t *) a->operands[1]->value)->index, TYPE_UINT64);
+        amd64_asm_operand_t *at = NULL;
+        int64_t disp = 0;
+        amd64_asm_operand_t *x = b->count == 2 ? b->operands[1] : NULL;
+        int64_t k = x && x->type == AMD64_ASM_OPERAND_TYPE_UINT8 ? (int8_t) ((asm_uint8_t *) x->value)->value
+                    : x && x->type == AMD64_ASM_OPERAND_TYPE_UINT32 ? (int32_t) ((asm_uint32_t *) x->value)->value
+                                                                    : 0;
+        if (str_equal(b->name, "inc") || str_equal(b->name, "dec")) {
+            disp = b->name[0] == 'i' ? 1 : -1;
+        } else if (k != 0 && k != INT32_MIN && (str_equal(b->name, "add") || str_equal(b->name, "sub"))) {
+            disp = b->name[0] == 'a' ? k : -k;
+        } else if (x && str_equal(b->name, "add") && amd64_plain_reg(x) && x->size == a->operands[0]->size &&
+                   !amd64_same_reg(x, a->operands[0]) && ((reg_t *) x->value)->index != rsp->index) {
+            at = SIB_REG(from, reg_select(((reg_t *) x->value)->index, TYPE_UINT64), 1, 0, QWORD);
+        }
+        if (disp != 0) {
+            // rsp and r12 as the base take a sib byte
+            bool sib = from->index == rsp->index || from->index == r12->index;
+            at = sib ? SIB_REG(from, NULL, 0, disp, QWORD) : DISP_REG(from, disp, QWORD);
+        }
+        if (at) {
+            amd64_asm_inst_t *lea = amd64_inst_copy(a);
+            lea->name = "lea";
+            lea->operands[1] = at;
+            out->take[out->count - 1] = lea;
+            i += 1;
+        }
+    }
+    c->asm_operations = out;
+}
+
+/**
+ * An "align" goes in front of each loop that holds no other and calls nothing: 16 bytes, as LLVM and GCC align them. The
+ * decoded instructions are kept by lines of 32 bytes, a loop of a dozen of them runs up to a half slower across one more
+ */
+static void amd64_align_loops(closure_t *c) {
+    slice_t *ops = c->asm_operations;
+    int n = ops->count;
+    table_t *labels = table_new(); // name -> 1 + index
+    bool *at = calloc(n + 1, sizeof(bool));
+    bool any = false;
+    int calls = -1; // the last call
+    int inner = -1; // the first instruction of the last loop, no loop around it is looked at
+    for (int i = 0; i < n; ++i) {
+        char *label = amd64_label(ops->take[i], NULL);
+        if (label) {
+            table_set(labels, label, (void *) (intptr_t) (i + 1));
+            continue;
+        }
+        if (str_equal(((amd64_asm_inst_t *) ops->take[i])->name, "call")) {
+            calls = i;
+            continue;
+        }
+        char *target = amd64_jump_target(ops->take[i]);
+        intptr_t start = target ? (intptr_t) table_get(labels, target) : 0;
+        if (start == 0 || start - 1 < calls || (inner > start - 1)) {
+            continue;
+        }
+        inner = (int) start - 1;
+        int first = inner;
+        while (first > 0 && amd64_label(ops->take[first - 1], NULL)) {
+            first--;
+        }
+        // the label of the function itself stays first
+        if (first > 0) {
+            at[first] = true;
+            any = true;
+        }
+    }
+    if (any) {
+        slice_t *out = slice_capacity_new(n + 4);
+        for (int i = 0; i < n; ++i) {
+            if (at[i]) {
+                amd64_asm_inst_t *align = NEW(amd64_asm_inst_t);
+                align->name = "align";
+                slice_push(out, align);
+            }
+            slice_push(out, ops->take[i]);
+        }
+        c->asm_operations = out;
+        c->aligned = true;
+    }
+    table_free(labels);
+    free(at);
+}
+
 void amd64_native(closure_t *c) {
     assert(c->module);
 
@@ -2062,7 +2209,10 @@ void amd64_native(closure_t *c) {
         // the runs the copies replace go after them
         c->asm_operations = flow_tail_dup(&amd64_flow, c->asm_operations);
         c->asm_operations = flow_drop_unreachable(&amd64_flow, c->asm_operations);
+        c->asm_operations = flow_invert_branches(&amd64_flow, c->asm_operations);
+        amd64_fuse_adds(c);
         c->asm_operations = flow_select_moves(&amd64_flow, c->asm_operations);
         amd64_shorten(c);
+        amd64_align_loops(c);
     }
 }
