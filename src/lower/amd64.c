@@ -528,6 +528,10 @@ static void amd64_lower_block(closure_t *c, basic_block_t *block) {
 
             // maybe empty
             linked_node *insert_head = insert_operations->front->succ->succ; // safepoint
+            // a .x function has none: when its body is a loop, this is the jump to it
+            if (insert_head && insert_head->value && lir_op_branch(insert_head->value)) {
+                insert_head = insert_head->prev;
+            }
 
             for (linked_node *sym_node = symbol_operations->front;
                  sym_node != symbol_operations->rear; sym_node = sym_node->succ) {
