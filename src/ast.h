@@ -1,6 +1,7 @@
 #ifndef NAX_SRC_AST_H_
 #define NAX_SRC_AST_H_
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,8 +15,6 @@
 #include "utils/stack.h"
 #include "utils/table.h"
 #include "utils/type.h"
-
-extern ast_fndef_t *ast_copy_global;
 
 typedef enum {
     AST_EXPR_LITERAL = 1, // 常数值 => 预计将存储在 data 段中
@@ -839,6 +838,8 @@ typedef struct {
     struct sc_map_sv method_table; // key = ident, value = ast_fndef_t
     int64_t hash;
     bool is_pub; // module 外可见, 默认 false
+    struct infer_log_t *infer_log; // what reducing type_expr adds to the program, NULL when it was added right away
+    bool is_unreduced; // type_expr cannot be reduced, each fn that names the type finds the error
 } ast_typedef_stmt_t;
 
 typedef struct {
@@ -854,6 +855,18 @@ typedef enum {
     AST_INLINE_NEVER, // #inline never: every call stays a call
 } ast_inline_kind_t;
 
+// Where infer is with a fn. It works on all fns at a time, see src/semantic/infer.c
+typedef struct {
+    struct infer_item_t *item; // infers the body and those of the local fns
+    bool returns_fn; // the return type is the fn the body returns, so whoever calls it needs the body inferred
+    struct infer_item_t *body_by; // returns_fn: the item inferring the body, NULL when it is done
+    struct infer_log_t *body_log; // returns_fn: what inferring the body adds to the program
+    ast_fndef_t *special_of; // a specialized fn: the template it was copied from
+    struct infer_item_t *special_by; // a specialized fn: the item making it, NULL when it is made
+    atomic_bool special_made; // a specialized fn: any thread may use it
+    struct infer_log_t *special_log; // a specialized fn: what making it adds to the program
+} infer_fn_t;
+
 struct ast_fndef_t {
     // 可执行文件中的 label, symbol 中表现为 FN 类型，但是如果 fn 引用了外部的环境，则不能直接调用该 fn, 需要将 fn 关联的环境一起传递进来
     char *symbol_name;
@@ -865,11 +878,10 @@ struct ast_fndef_t {
     slice_t *body; // ast_stmt* 函数体
     void *closure; // closure 数据冗余
 
-    // 记录当前 tpl fn 接受的泛型参数组合，避免重复生成 special fn
-    table_t *generics_hash_table;
     ast_fndef_t *callback_template;
     bool body_inferred;
     bool return_bound;
+    infer_fn_t infer;
 
     // infer call 时具体为 generics_params 分配的 args, 不需要单独初始化
     table_t *generics_args_table;
@@ -1123,7 +1135,7 @@ static inline ast_fndef_t *ast_fndef_new(module_t *m, int line, int column) {
     fndef->is_pub = false;
     fndef->is_test = false;
     fndef->test_name = NULL;
-    fndef->module = m->current_source ? m->current_source->module : m; // m may be the copy a parser thread works on
+    fndef->module = module_self(m);
     fndef->rel_path = m->rel_path;
     fndef->symbol_name = NULL;
     fndef->linkid = NULL;

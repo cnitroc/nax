@@ -291,13 +291,20 @@ int64_t type_alignof(type_t t) {
  * @param t
  * @return
  */
+type_t type_stored(type_t t) {
+    if (t.in_heap && !kind_in_heap(t.kind) && !(t.kind == TYPE_ARR && t.storage_size > TYPE_ARR_STACK_MAX)) {
+        t.in_heap = false;
+    }
+    return t;
+}
+
 type_t type_refof(type_t t) {
     type_t result = {0};
     result.status = t.status;
 
     result.kind = TYPE_REF;
     result.ptr = NEW(type_ptr_t);
-    result.ptr->value_type = t;
+    result.ptr->value_type = type_stored(t);
     //    result.ident = t.ident;
     //    result.ident_kind = t.ident_kind;
     //    result.args = t.args;
@@ -317,7 +324,7 @@ type_t type_ptrof(type_t t) {
 
     result.kind = TYPE_PTR;
     result.ptr = NEW(type_ptr_t);
-    result.ptr->value_type = t;
+    result.ptr->value_type = type_stored(t);
     result.line = t.line;
     result.column = t.column;
     result.in_heap = false;

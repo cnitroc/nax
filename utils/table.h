@@ -19,6 +19,9 @@ typedef struct {
     table_entry *entries;
 } table_t;
 
+// the hash the tables use, the low bits are the mixed ones
+uint32_t table_hash(const char *key, size_t len);
+
 table_t *table_new();
 
 void table_init(table_t *t);

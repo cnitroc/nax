@@ -5,6 +5,7 @@
 #include <float.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -755,6 +756,10 @@ int64_t type_alignof(type_t t);
  */
 bool type_is_pointer_heap(type_t t);
 
+// the type of a value inside of another one or behind a pointer. A captured variable is in the heap, not its type: the
+// mark stays with the variable
+type_t type_stored(type_t t);
+
 type_t type_refof(type_t t);
 
 type_t type_ptrof(type_t t);
@@ -802,6 +807,9 @@ bool type_each_field(type_t t, int64_t base, type_field_fn fn, void *ctx);
  * @param type
  * @return
  */
+// a larger array is in the heap
+#define TYPE_ARR_STACK_MAX (64 * 1024)
+
 static inline bool kind_in_heap(type_kind kind) {
     assert(kind > 0);
     return kind == TYPE_COROUTINE_T || kind == TYPE_CHAN;
@@ -1013,38 +1021,9 @@ static inline list_t *type_abi_elements(list_t *old, list_t *from, uint64_t offs
     return result;
 }
 
-static inline list_t *type_abi_struct(type_t t) {
-    if (t.kind == TYPE_FN && t.fn->env) {
-        t = (type_t) {.kind = TYPE_STRUCT, .struct_ = t.fn->env, .abi_struct = t.abi_struct};
-    }
-
-    if (t.kind == TYPE_STRUCT) {
-        assert(t.struct_ != NULL);
-        assert(t.struct_->properties != NULL);
-        return type_abi_elements(t.abi_struct, t.struct_->properties, offsetof(struct_property_t, type));
-    }
-
-    if (t.kind == TYPE_TUPLE) {
-        assert(t.tuple != NULL);
-        assert(t.tuple->elements != NULL);
-        return type_abi_elements(t.abi_struct, t.tuple->elements, 0);
-    }
-
-    // these kinds are the same runtime struct for every type, one list serves them all
-    static list_t *fixed_lists[TYPE_INTERFACE + 1] = {0};
-    bool is_fixed = t.kind == TYPE_FN || t.kind == TYPE_ANY || t.kind == TYPE_INTERFACE || t.kind == TYPE_STRING ||
-                    t.kind == TYPE_VEC || t.kind == TYPE_MAP || t.kind == TYPE_SET;
-    if (!is_fixed && t.kind != TYPE_UNION && t.kind != TYPE_TAGGED_UNION) {
-        return NULL;
-    }
-    if (is_fixed && fixed_lists[t.kind]) {
-        return fixed_lists[t.kind];
-    }
-
-    list_t *result = ct_list_new_cap(sizeof(type_t), is_fixed ? 7 : 2);
-    if (is_fixed) {
-        fixed_lists[t.kind] = result;
-    }
+// the runtime struct a value of these kinds is
+static inline list_t *type_abi_runtime_struct(type_t t) {
+    list_t *result = ct_list_new_cap(sizeof(type_t), 7);
 
     if (t.kind == TYPE_FN) {
         type_t word = type_kind_new(TYPE_UINT64);
@@ -1169,6 +1148,45 @@ static inline list_t *type_abi_struct(type_t t) {
     }
 
     return NULL;
+}
+
+static inline list_t *type_abi_struct(type_t t) {
+    if (t.kind == TYPE_FN && t.fn->env) {
+        t = (type_t) {.kind = TYPE_STRUCT, .struct_ = t.fn->env, .abi_struct = t.abi_struct};
+    }
+
+    if (t.kind == TYPE_STRUCT) {
+        assert(t.struct_ != NULL);
+        assert(t.struct_->properties != NULL);
+        return type_abi_elements(t.abi_struct, t.struct_->properties, offsetof(struct_property_t, type));
+    }
+
+    if (t.kind == TYPE_TUPLE) {
+        assert(t.tuple != NULL);
+        assert(t.tuple->elements != NULL);
+        return type_abi_elements(t.abi_struct, t.tuple->elements, 0);
+    }
+
+    if (t.kind == TYPE_UNION || t.kind == TYPE_TAGGED_UNION) {
+        return type_abi_runtime_struct(t);
+    }
+
+    if (t.kind != TYPE_FN && t.kind != TYPE_ANY && t.kind != TYPE_INTERFACE && t.kind != TYPE_STRING &&
+        t.kind != TYPE_VEC && t.kind != TYPE_MAP && t.kind != TYPE_SET) {
+        return NULL;
+    }
+
+    // these kinds are the same struct for every type, one list serves them all: that of the thread that is first
+    static _Atomic(list_t *) lists[TYPE_INTERFACE + 1];
+    list_t *list = atomic_load_explicit(&lists[t.kind], memory_order_acquire);
+    if (!list) {
+        list_t *made = type_abi_runtime_struct(t);
+        if (atomic_compare_exchange_strong_explicit(&lists[t.kind], &list, made, memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            list = made;
+        }
+    }
+    return list;
 }
 
 static inline type_kind type_map_imm_kind(type_t t) {

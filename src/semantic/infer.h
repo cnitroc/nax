@@ -10,7 +10,8 @@
 
 void pre_infer(module_t *m);
 
-void infer(module_t *m);
+// global_eval and infer of all modules
+void infer_modules(slice_t *modules);
 
 type_t infer_global_expr(module_t *m, ast_expr_t *expr, type_t target_type);
 

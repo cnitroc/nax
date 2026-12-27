@@ -1873,14 +1873,7 @@ static void build_compiler(slice_t *modules, bool is_archive) {
         pre_infer(m);
     }
 
-    // global eval pass
-    // 对全局变量做编译期求值与内存布局初始化
-    for (int i = modules->count - 1; i >= 0; --i) {
-        module_t *m = modules->take[i];
-        global_eval(m);
-
-        infer(m);
-    }
+    infer_modules(modules);
 
     // linear: 先把所有 module 编译为 lir，inline 需要在 caller 处看到 callee 的 lir
     linear(modules);

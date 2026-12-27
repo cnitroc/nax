@@ -3685,9 +3685,8 @@ static char *linear_interface_vtable(module_t *m, ast_typedef_stmt_t *typedef_st
         assert(ast_fndef);
         if (ast_fndef->is_generics) {
             assert(impl_args_hash);
-            ast_fndef = table_get(ast_fndef->generics_hash_table, impl_args_hash);
-            assert(ast_fndef);
-            fn_ident = ast_fndef->symbol_name;
+            fn_ident = str_connect_by(ast_fndef->symbol_name, impl_args_hash, GEN_REWRITE_SEPARATOR);
+            ast_fndef = symbol_table_get(fn_ident)->ast_value;
         }
         symbol_t *fn_symbol = symbol_table_get(fn_ident);
         assert(fn_symbol);

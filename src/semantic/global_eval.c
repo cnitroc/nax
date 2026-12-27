@@ -548,34 +548,30 @@ static void global_eval_write_expr(module_t *m, type_t target_type, ast_expr_t *
     }
 }
 
-void global_eval(module_t *m) {
-    for (int i = 0; i < m->global_vardef->count; ++i) {
-        ast_vardef_stmt_t *vardef = m->global_vardef->take[i];
-        if (vardef->rel_path) {
-            m->rel_path = vardef->rel_path;
-        }
-        ast_var_decl_t *var_decl = &vardef->var_decl;
-
-        INFER_ASSERTF(vardef->right != NULL, "global var '%s' must have initializer", var_decl->ident);
-
-        SET_LINE_COLUMN(vardef->right);
-        global_eval_precheck_expr(m, vardef->right);
-
-        var_decl->type = reduction_type(m, var_decl->type);
-        INFER_ASSERTF(var_decl->type.kind != TYPE_VOID, "cannot assign to void");
-
-        type_t right_type = infer_global_expr(m, vardef->right, var_decl->type);
-        INFER_ASSERTF(right_type.kind != TYPE_VOID, "cannot assign void to global var");
-
-        if (var_decl->type.kind == TYPE_UNKNOWN) {
-            INFER_ASSERTF(global_type_confirmed(right_type), "global right type not confirmed");
-            var_decl->type = right_type;
-        }
-
-        var_decl->type = reduction_type(m, var_decl->type);
-        INFER_ASSERTF(global_type_confirmed(var_decl->type), "global type not confirmed");
-
-        vardef->global_data = mallocz(var_decl->type.storage_size);
-        global_eval_write_expr(m, var_decl->type, vardef->right, vardef->global_data);
+void global_eval(module_t *m, ast_vardef_stmt_t *vardef) {
+    if (vardef->rel_path) {
+        m->rel_path = vardef->rel_path;
     }
+    ast_var_decl_t *var_decl = &vardef->var_decl;
+
+    INFER_ASSERTF(vardef->right != NULL, "global var '%s' must have initializer", var_decl->ident);
+
+    SET_LINE_COLUMN(vardef->right);
+    global_eval_precheck_expr(m, vardef->right);
+
+    type_t type = reduction_type(m, var_decl->type);
+    INFER_ASSERTF(type.kind != TYPE_VOID, "cannot assign to void");
+
+    type_t right_type = infer_global_expr(m, vardef->right, type);
+    INFER_ASSERTF(right_type.kind != TYPE_VOID, "cannot assign void to global var");
+
+    if (type.kind == TYPE_UNKNOWN) {
+        INFER_ASSERTF(global_type_confirmed(right_type), "global right type not confirmed");
+        type = reduction_type(m, right_type);
+        var_decl->type = type;
+    }
+    INFER_ASSERTF(global_type_confirmed(type), "global type not confirmed");
+
+    vardef->global_data = mallocz(type.storage_size);
+    global_eval_write_expr(m, type, vardef->right, vardef->global_data);
 }

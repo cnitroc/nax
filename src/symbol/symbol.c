@@ -1,23 +1,104 @@
 #include "symbol.h"
-#include "utils/helper.h"
 
-/**
- * 编译时产生的所有符号都进行唯一处理后写入到该 table 中
- * 1. 模块名 + fn名称
- * 2. 作用域不同时允许同名的符号(局部变量)，也进行唯一性处理
- *
- * 符号的来源有
- * 1. 局部变量与全局变量
- * 2. 函数
- * 3. 自定义 type, 例如 type foo = int
- */
-table_t *symbol_table;
+#include <sched.h>
+
+#include "utils/helper.h"
 
 slice_t *symbol_fn_list;
 
 slice_t *symbol_var_list;
 
-slice_t *symbol_typedef_list;
+/**
+ * The table of the symbols, with open addressing like utils/table.h. The passes that run on all cores look up far more
+ * symbols than they enter, so a lookup takes no lock: a slot is published by its symbol, and a table that is full is
+ * replaced by a larger copy while the readers go on in the old one. symbol_lock is held to enter a symbol.
+ */
+typedef struct {
+    const char *key;
+    uint32_t hash;
+    uint32_t len;
+    _Atomic(symbol_t *) symbol; // stored last, NULL: the slot is free
+} symbol_slot_t;
+
+typedef struct {
+    uint32_t count;
+    uint32_t capacity; // a power of two
+    symbol_slot_t *slots;
+} symbol_map_t;
+
+static _Atomic(symbol_map_t *) symbol_map;
+static atomic_flag symbol_lock = ATOMIC_FLAG_INIT;
+
+static symbol_map_t *symbol_map_new(uint32_t capacity) {
+    symbol_map_t *map = NEW(symbol_map_t);
+    map->capacity = capacity;
+    map->slots = mallocz(sizeof(symbol_slot_t) * capacity);
+    return map;
+}
+
+// the slot of key, or the free one where it belongs
+static symbol_slot_t *symbol_slot(symbol_map_t *map, const char *key, uint32_t hash, uint32_t len) {
+    uint32_t mask = map->capacity - 1;
+    for (uint32_t i = hash & mask;; i = (i + 1) & mask) {
+        symbol_slot_t *slot = &map->slots[i];
+        if (!atomic_load_explicit(&slot->symbol, memory_order_acquire)) {
+            return slot;
+        }
+        if (slot->hash == hash && slot->len == len && memcmp(slot->key, key, len) == 0) {
+            return slot;
+        }
+    }
+}
+
+static symbol_t *symbol_map_get(const char *ident) {
+    size_t len = strlen(ident);
+    symbol_map_t *map = atomic_load_explicit(&symbol_map, memory_order_acquire);
+    symbol_slot_t *slot = symbol_slot(map, ident, table_hash(ident, len), (uint32_t) len);
+    return atomic_load_explicit(&slot->symbol, memory_order_acquire);
+}
+
+static void symbol_slot_fill(symbol_map_t *map, symbol_slot_t *slot, const char *key, uint32_t hash, uint32_t len,
+                             symbol_t *s) {
+    slot->key = key;
+    slot->hash = hash;
+    slot->len = len;
+    map->count++;
+    atomic_store_explicit(&slot->symbol, s, memory_order_release);
+}
+
+// false: s takes the place of another symbol of the same name
+static bool symbol_map_set(symbol_t *s) {
+    size_t len = strlen(s->ident);
+    uint32_t hash = table_hash(s->ident, len);
+
+    while (atomic_flag_test_and_set_explicit(&symbol_lock, memory_order_acquire)) {
+        sched_yield();
+    }
+    symbol_map_t *map = atomic_load_explicit(&symbol_map, memory_order_relaxed);
+    if ((map->count + 1) * 4 > map->capacity * 3) {
+        symbol_map_t *larger = symbol_map_new(map->capacity * 2);
+        for (uint32_t i = 0; i < map->capacity; ++i) {
+            symbol_slot_t *old = &map->slots[i];
+            symbol_t *symbol = atomic_load_explicit(&old->symbol, memory_order_relaxed);
+            if (symbol) {
+                symbol_slot_t *slot = symbol_slot(larger, old->key, old->hash, old->len);
+                symbol_slot_fill(larger, slot, old->key, old->hash, old->len, symbol);
+            }
+        }
+        atomic_store_explicit(&symbol_map, larger, memory_order_release);
+        map = larger;
+    }
+
+    symbol_slot_t *slot = symbol_slot(map, s->ident, hash, (uint32_t) len);
+    bool is_new = !atomic_load_explicit(&slot->symbol, memory_order_relaxed);
+    if (is_new) {
+        symbol_slot_fill(map, slot, s->ident, hash, (uint32_t) len, s);
+    } else {
+        atomic_store_explicit(&slot->symbol, s, memory_order_release);
+    }
+    atomic_flag_clear_explicit(&symbol_lock, memory_order_release);
+    return is_new;
+}
 
 static ast_typedef_stmt_t *builtin_typedef_base(char *ident) {
     ast_typedef_stmt_t *stmt = NEW(ast_typedef_stmt_t);
@@ -139,16 +220,15 @@ static void symbol_register_builtin_types() {
 }
 
 void symbol_init() {
-    symbol_table = table_new();
+    atomic_store_explicit(&symbol_map, symbol_map_new(1024), memory_order_release);
     symbol_fn_list = slice_new();
     symbol_var_list = slice_new();
-    symbol_typedef_list = slice_new();
 
     symbol_register_builtin_types();
 }
 
-static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void *ast_value, bool is_local,
-                                         module_t *owner, bool is_pub) {
+static symbol_t *symbol_new(string ident, symbol_type_t type, void *ast_value, bool is_local, module_t *owner,
+                            bool is_pub) {
     symbol_t *s = NEW(symbol_t);
     s->ident = ident;
     s->type = type;
@@ -156,21 +236,33 @@ static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void 
     s->is_local = is_local;
     s->owner = owner;
     s->is_pub = is_pub;
-    bool is_new = table_set(symbol_table, ident, s);
+    return s;
+}
 
-    if (type == SYMBOL_FN) {
-        slice_push(symbol_fn_list, s);
+void symbol_list(symbol_t *symbol) {
+    if (symbol->type == SYMBOL_FN) {
+        slice_push(symbol_fn_list, symbol);
     }
 
     // the list serves the symbol table of the runtime, a local var is not in it
-    if (type == SYMBOL_VAR && !is_local) {
-        slice_push(symbol_var_list, s);
+    if (symbol->type == SYMBOL_VAR && !symbol->is_local) {
+        slice_push(symbol_var_list, symbol);
     }
+}
 
-    if (type == SYMBOL_TYPE) {
-        slice_push(symbol_typedef_list, s);
-    }
+symbol_t *symbol_table_put(string ident, symbol_type_t type, void *ast_value, bool is_local, module_t *owner,
+                           bool is_pub) {
+    symbol_t *s = symbol_new(ident, type, ast_value, is_local, owner, is_pub);
+    symbol_map_set(s);
+    return s;
+}
 
+// NULL when the ident had a symbol
+static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void *ast_value, bool is_local,
+                                         module_t *owner, bool is_pub) {
+    symbol_t *s = symbol_new(ident, type, ast_value, is_local, owner, is_pub);
+    bool is_new = symbol_map_set(s);
+    symbol_list(s);
     return is_new ? s : NULL;
 }
 
@@ -184,15 +276,15 @@ symbol_t *symbol_table_set_module(string ident, symbol_type_t type, void *ast_va
 }
 
 bool symbol_accessible_from(symbol_t *symbol, module_t *from) {
-    return symbol && (!symbol->owner || symbol->owner == from || symbol->is_pub);
+    return symbol && (!symbol->owner || symbol->owner == module_self(from) || symbol->is_pub);
 }
 
 symbol_t *symbol_table_get_noref(char *ident) {
-    return table_get(symbol_table, ident);
+    return symbol_map_get(ident);
 }
 
 symbol_t *symbol_table_get(char *ident) {
-    symbol_t *s = table_get(symbol_table, ident);
+    symbol_t *s = symbol_map_get(ident);
     if (!s) {
         return NULL;
     }

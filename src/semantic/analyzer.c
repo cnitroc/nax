@@ -332,7 +332,7 @@ static char *analyzer_resolve_global_typedef(module_t *m, analyzer_scope_t *scop
     }
 
     // builtin 中的全局类型
-    s = table_get(symbol_table, ident);
+    s = symbol_table_get_noref(ident);
     if (s != NULL) {
         analyzer_scope_access_assert(m, scope, s, ident);
         // 不需要改写使用的名称了
@@ -1657,7 +1657,7 @@ static bool analyzer_as_star_or_builtin_ident(module_t *m, analyzer_scope_t *sco
     }
 
     // - builtin 产生的全局符号
-    symbol_t *s = table_get(symbol_table, ident->literal);
+    symbol_t *s = symbol_table_get_noref(ident->literal);
     if (s != NULL) {
         analyzer_scope_access_assert(m, scope, s, ident->literal);
         // builtin global Symbol does not require symbol rewriting
@@ -1740,7 +1740,7 @@ static void rewrite_select_expr(module_t *m, ast_expr_t *expr) {
         analyzer_scope_t scope = analyzer_name_scope(m, ident->source, ident->mark, ident->literal);
 
         char *current_module_ident = ident_with_prefix(scope.module->ident, ident->literal);
-        symbol_t *s = table_get(symbol_table, current_module_ident);
+        symbol_t *s = symbol_table_get_noref(current_module_ident);
         if (s != NULL) {
             analyzer_scope_access_assert(m, &scope, s, ident->literal);
             ident->literal = current_module_ident; // 找到了则修改为全局名称

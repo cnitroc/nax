@@ -2,17 +2,199 @@
 #include "generics.h"
 #include "interface.h"
 
+#include <pthread.h>
 #include <string.h>
 
 #include "analyzer.h"
+#include "global_eval.h"
 #include "src/astgen.h"
 #include "src/debug/debug.h"
 #include "src/error.h"
+#include "src/parallel.h"
+
+/**
+ * infer works on all fns of the program at a time, on all cores, see infer_modules. A fn reads the types, the symbols
+ * and the declared fns the passes before made, and writes its own ast. What is shared beyond that:
+ *
+ * - What a fn adds to the program as a whole, the rtypes, the symbols of specialized fns and these fns themselves, goes
+ *   into the log of its item. When all are done the logs are replayed in the order one thread would have worked in, so
+ *   the program does not depend on the threads.
+ * - A specialized fn, and the body of a fn that returns a fn, is made once under infer_mutex, by whoever needs it first.
+ *   It has a log of its own, replayed where the first one in that order needs it.
+ * - The typedefs are reduced before the fns, in the order of the program: when two name each other, the result depends
+ *   on the one that comes first.
+ *
+ * pre_infer has one thread and adds everything right away, infer_log is NULL.
+ */
+typedef enum {
+    INFER_RTYPE, // type_t
+    INFER_SYMBOL, // symbol_t, see symbol_list
+    INFER_FN, // ast_fndef_t, a specialized fn, its body comes after the fns that wait already
+    INFER_LOG, // infer_log_t, the work on something others may have needed before
+} infer_add_kind_t;
+
+typedef struct {
+    infer_add_kind_t kind;
+    void *value;
+    int64_t hash; // of an rtype
+} infer_add_t;
+
+typedef struct infer_log_t {
+    infer_add_t *adds;
+    int count;
+    int capacity;
+    bool replayed;
+} infer_log_t;
+
+// the work of one thread at a time: a fn with its local fns, a global var or a typedef
+typedef struct infer_item_t {
+    ast_fndef_t *fn;
+    ast_vardef_stmt_t *global_var;
+    module_t *module; // of global_var
+    infer_log_t log;
+    module_t *failed; // it holds the error that ended the item, NULL: there was none
+} infer_item_t;
+
+static _Thread_local infer_log_t *infer_log; // where the additions go, NULL: into the program
+static _Thread_local infer_item_t *infer_item;
+
+static pthread_mutex_t infer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int infer_locked; // how many times this thread holds it
+static slice_t *infer_specials; // under infer_mutex: the specialized fns nobody has inferred yet
 
 static type_t reduction_type_visited(module_t *m, type_t t, struct sc_map_s64 *visited);
+static void reduction_at(module_t *m, type_t *t);
 static type_t infer_with_target(module_t *m, ast_expr_t *expr, type_t target_type, bool bind);
 static void infer_captures(module_t *m, ast_fndef_t *fn);
 static void infer_factory(module_t *caller, ast_fndef_t *fn);
+
+static void infer_lock() {
+    if (infer_locked++ == 0) {
+        pthread_mutex_lock(&infer_mutex);
+    }
+}
+
+static void infer_unlock() {
+    if (--infer_locked == 0) {
+        pthread_mutex_unlock(&infer_mutex);
+    }
+}
+
+// under infer_mutex: an error ended the item that was at it, or it would have the mutex
+static bool infer_was_left(infer_item_t *by) {
+    return by && by != infer_item;
+}
+
+static void infer_log_push(infer_add_kind_t kind, void *value, int64_t hash) {
+    infer_log_t *log = infer_log;
+    if (log->count == log->capacity) {
+        log->capacity = log->capacity ? log->capacity * 2 : 16;
+        log->adds = realloc(log->adds, sizeof(infer_add_t) * log->capacity);
+    }
+    log->adds[log->count++] = (infer_add_t) {.kind = kind, .value = value, .hash = hash};
+}
+
+// whether infer_log has the key lately, a fn names the same few types over and over
+static bool infer_log_has(int64_t key) {
+    static _Thread_local struct {
+        int64_t key;
+        infer_log_t *log;
+    } recent[512];
+
+    size_t i = ((uint64_t) key * 0x9e3779b97f4a7c15ULL) >> 55;
+    if (recent[i].log == infer_log && recent[i].key == key) {
+        return true;
+    }
+    recent[i].key = key;
+    recent[i].log = infer_log;
+    return false;
+}
+
+static void infer_add_rtype(type_t t) {
+    if (!infer_log) {
+        ct_register_rtype(t);
+        return;
+    }
+    if (t.kind == TYPE_IDENT) {
+        return;
+    }
+    int64_t hash = type_hash(t);
+    if (ct_rtype_find(hash) < 0 && !infer_log_has(hash)) {
+        infer_log_push(INFER_RTYPE, COPY_NEW(type_t, &t), hash);
+    }
+}
+
+static void infer_add_symbol(symbol_t *symbol) {
+    if (!infer_log) {
+        symbol_list(symbol);
+        return;
+    }
+    infer_log_push(INFER_SYMBOL, symbol, 0);
+}
+
+static void infer_add_fn(module_t *m, ast_fndef_t *fn) {
+    if (!infer_log) {
+        assert(m->temp_worklist);
+        linked_push(m->temp_worklist, fn);
+        return;
+    }
+    infer_log_push(INFER_FN, fn, 0);
+    slice_push(infer_specials, fn);
+}
+
+// the item needs what log has the additions of, NULL: they are in the program already
+static void infer_add_log(infer_log_t *log) {
+    if (infer_log && log && !infer_log_has((int64_t) (intptr_t) log)) {
+        infer_log_push(INFER_LOG, log, 0);
+    }
+}
+
+static void infer_replay(infer_log_t *log, linked_t *worklist) {
+    if (log->replayed) {
+        return;
+    }
+    log->replayed = true;
+    for (int i = 0; i < log->count; ++i) {
+        infer_add_t *add = &log->adds[i];
+        switch (add->kind) {
+            case INFER_RTYPE:
+                if (ct_rtype_find(add->hash) < 0) {
+                    ct_register_rtype(*(type_t *) add->value);
+                }
+                break;
+            case INFER_SYMBOL:
+                symbol_list(add->value);
+                break;
+            case INFER_FN:
+                linked_push(worklist, add->value);
+                break;
+            case INFER_LOG:
+                infer_replay(add->value, worklist);
+                break;
+        }
+    }
+}
+
+// work(arg) as the item, an error ends it and stays in the item
+static void infer_run(infer_item_t *item, void (*work)(void *arg), void *arg) {
+    jmp_buf *outer = error_catch;
+    jmp_buf caught;
+    error_catch = &caught;
+    infer_item = item;
+    infer_log = &item->log;
+    if (setjmp(caught) == 0) {
+        work(arg);
+    } else {
+        item->failed = error_module;
+        if (infer_locked) {
+            infer_locked = 1;
+            infer_unlock();
+        }
+    }
+    infer_item = NULL;
+    infer_log = NULL;
+    error_catch = outer;
+}
 
 // Only a declared callback is an implicit type parameter. An explicit generic
 // parameter such as vec<T>.push(T value) is fixed by its existing substitution.
@@ -93,8 +275,6 @@ static list_t *infer_struct_properties(module_t *m, type_struct_t *type_struct, 
 static type_t infer_call(module_t *m, ast_call_t *call, type_t target_type, bool check_errable);
 
 static type_fn_t *infer_call_args(module_t *m, ast_call_t *call, type_fn_t *target_type_fn);
-
-static void infer_fndef(module_t *m, ast_fndef_t *fn);
 
 static type_t infer_asm_reg_type(module_t *m, ast_expr_t *expr);
 
@@ -177,16 +357,18 @@ static void generics_constraints_check(module_t *m, ast_generics_constraints *co
         return;
     }
 
-    // 对 constraints 进行类型还原
+    // 对 constraints 进行类型还原, the template keeps them as they are: others specialize it at the same time
+    list_t *interfaces = ct_list_new(sizeof(type_t));
     for (int j = 0; j < constraints->elements->length; ++j) {
         type_t *constraint = ct_list_value(constraints->elements, j);
-        *constraint = reduction_type(m, *constraint);
-        INFER_ASSERTF(constraint->kind == TYPE_INTERFACE,
+        type_t reduced = reduction_type(m, type_copy(m, *constraint));
+        INFER_ASSERTF(reduced.kind == TYPE_INTERFACE,
                       "generic constraints only support interface '&' constraints");
+        ct_list_push(interfaces, &reduced);
     }
 
-    for (int i = 0; i < constraints->elements->length; ++i) {
-        type_t *expect_interface_type = ct_list_value(constraints->elements, i);
+    for (int i = 0; i < interfaces->length; ++i) {
+        type_t *expect_interface_type = ct_list_value(interfaces, i);
         assert(expect_interface_type->ident_kind == TYPE_IDENT_INTERFACE);
         assert(expect_interface_type->kind == TYPE_INTERFACE);
 
@@ -819,7 +1001,7 @@ static table_t *generics_args_table(module_t *m, ast_fndef_t *temp_fn, ast_call_
     // 先按顺序灌入显式泛型参数，剩余参数再自动推导（支持 impl 类型参数前缀 + 方法参数推导）
     for (int i = 0; i < explicit_args_len; i++) {
         type_t *arg_type = ct_list_value(call->generics_args, i);
-        *arg_type = reduction_type(m, *arg_type);
+        reduction_at(m, arg_type);
         ast_generics_param_t *param = ct_list_value(temp_fn->generics_params, i);
         table_set(args_table, param->ident, arg_type);
     }
@@ -940,7 +1122,7 @@ static char *generics_impl_args_hash(module_t *m, list_t *args) {
     char *str = "fn.";
     for (int i = 0; i < args->length; ++i) {
         type_t *arg_type = ct_list_value(args, i);
-        *arg_type = reduction_type(m, *arg_type);
+        reduction_at(m, arg_type);
 
         str = str_connect(str, itoa(type_hash(*arg_type)));
     }
@@ -1172,7 +1354,7 @@ static type_t infer_as_expr(module_t *m, ast_expr_t *expr) {
     if (as_expr->union_tag) {
         INFER_ASSERTF(as_expr->src.type.kind == TYPE_TAGGED_UNION, "unexpected as expr");
         ast_tagged_union_t *tag = as_expr->union_tag->value;
-        tag->element->type = reduction_type(m, tag->element->type);
+        reduction_at(m, &tag->element->type);
         as_expr->target_type = tag->element->type;
 
         return tag->element->type;
@@ -1867,8 +2049,8 @@ static type_t infer_ident(module_t *m, ast_ident *ident) {
     if (symbol->type == SYMBOL_VAR) {
         ast_var_decl_t *symbol_var = symbol->ast_value;
 
-        symbol_var->type = reduction_type(m, symbol_var->type); // 对全局符号表中的类型进行类型还原
-        assert(symbol_var->type.kind != TYPE_UNKNOWN);
+        reduction_at(m, &symbol_var->type); // 对全局符号表中的类型进行类型还原
+        INFER_ASSERTF(symbol_var->type.kind != TYPE_UNKNOWN, "type of '%s' not confirmed", ident->display_literal);
         return symbol_var->type;
     }
 
@@ -2397,7 +2579,10 @@ static type_t infer_select_expr(module_t *m, ast_expr_t *expr) {
         if (symbol && symbol->type == SYMBOL_TYPE) {
             ast_typedef_stmt_t *typedef_stmt = symbol->ast_value;
 
+            if (typedef_stmt->is_unreduced) infer_lock();
             type_t extract_type = reduction_type(m, typedef_stmt->type_expr);
+            if (typedef_stmt->is_unreduced) infer_unlock();
+            infer_add_log(typedef_stmt->infer_log);
 
             if (typedef_stmt->is_enum) {
                 type_enum_t *type_enum = typedef_stmt->type_expr.value;
@@ -2455,7 +2640,7 @@ static type_t infer_select_expr(module_t *m, ast_expr_t *expr) {
         struct_property_t *p = type_struct_property(type_struct, select->key);
         INFER_ASSERTF(p, "type %s no property '%s'", type_format(left_type), select->key);
 
-        p->type = reduction_type(m, p->type);
+        reduction_at(m, &p->type);
 
         // 改写
         ast_struct_select_t *struct_select = NEW(ast_struct_select_t);
@@ -2473,8 +2658,8 @@ static type_t infer_select_expr(module_t *m, ast_expr_t *expr) {
     exit(1);
 }
 
-static ast_fndef_t *specialize_fn(module_t *m, ast_fndef_t *base, char *symbol_name, char *args_hash,
-                                  table_t *args_table, list_t *callback_args);
+static ast_fndef_t *specialize_fn(module_t *m, ast_fndef_t *tpl_fn, char *symbol_name, char *args_hash,
+                                  table_t *args_table, ast_fndef_t *callback_base, list_t *callback_args);
 
 static ast_fndef_t *known_function(ast_expr_t *expr) {
     if (expr->type.fn->env) return symbol_table_get_noref(expr->type.fn->env->ident)->ast_value;
@@ -2570,7 +2755,8 @@ static type_fn_t *infer_call_args(module_t *m, ast_call_t *call, type_fn_t *targ
 
     char *hash = itoa(hash_string(key));
     char *name = str_connect_by(base->callback_template->symbol_name, hash, GEN_REWRITE_SEPARATOR);
-    ast_fndef_t *special = specialize_fn(m, base, name, hash, base->generics_args_table, call->args);
+    ast_fndef_t *special = specialize_fn(m, base->callback_template, name, hash, base->generics_args_table, base,
+                                         call->args);
     if (!target_type_fn->env) {
         call->left = *ast_ident_expr(call->left.line, call->left.column, special->symbol_name);
     }
@@ -2594,37 +2780,54 @@ static ast_fndef_t *generics_special_fn(module_t *m, ast_call_t *call, type_t ta
     // A constrained overload may supply the template for these type arguments.
     symbol_t *symbol = symbol_table_get(symbol_name);
     ast_fndef_t *tpl_fn = symbol ? symbol->ast_value : temp_fn;
-    return specialize_fn(m, tpl_fn, symbol_name, args_hash, args_table, NULL);
+    if (tpl_fn->infer.special_of) {
+        tpl_fn = tpl_fn->infer.special_of;
+    }
+    return specialize_fn(m, tpl_fn, symbol_name, args_hash, args_table, NULL, NULL);
 }
 
-static ast_fndef_t *specialize_fn(module_t *m, ast_fndef_t *base, char *symbol_name, char *args_hash,
-                                  table_t *args_table, list_t *callback_args) {
-    ast_fndef_t *tpl_fn = callback_args ? base->callback_template : base;
-    if (tpl_fn->generics_hash_table == NULL) {
-        tpl_fn->generics_hash_table = table_new();
+// tpl_fn for the type arguments, or for the fns in callback_args of a call of callback_base. The name stands for both, it
+// is made once.
+static ast_fndef_t *specialize_fn(module_t *m, ast_fndef_t *tpl_fn, char *symbol_name, char *args_hash,
+                                  table_t *args_table, ast_fndef_t *callback_base, list_t *callback_args) {
+    symbol_t *symbol = symbol_table_get_noref(symbol_name);
+    ast_fndef_t *made = symbol ? symbol->ast_value : NULL;
+    if (made && atomic_load_explicit(&made->infer.special_made, memory_order_acquire)) {
+        infer_add_log(made->infer.special_log);
+        return made;
     }
 
-    ast_fndef_t *special_fn = table_get(tpl_fn->generics_hash_table, args_hash);
-    if (special_fn) {
-        return special_fn;
+    // Most of the work is the copy, so it is made before the mutex is taken. Another thread may turn out to be first.
+    ast_fndef_t *special_fn = ast_fndef_copy(m, tpl_fn);
+    infer_lock();
+    symbol = symbol_table_get_noref(symbol_name);
+    made = symbol ? symbol->ast_value : NULL;
+    // one that was left in an error is made anew, the error names the line that needs it
+    if (made && made->infer.special_of && !infer_was_left(made->infer.special_by)) {
+        infer_unlock();
+        infer_add_log(made->infer.special_log);
+        return made;
     }
 
-    special_fn = ast_fndef_copy(m, tpl_fn);
+    special_fn->infer.special_of = tpl_fn;
+    special_fn->infer.special_by = infer_item;
+    infer_log_t *log = infer_log;
+    if (log) {
+        infer_log = special_fn->infer.special_log = NEW(infer_log_t);
+    }
 
     // 分配泛型参数，此时泛型函数中的 type_param 还没有进行特化处理
-    table_set(tpl_fn->generics_hash_table, args_hash, special_fn);
-
     special_fn->generics_args_hash = args_hash;
     special_fn->generics_args_table = args_table;
     for (int i = 0; i < special_fn->params->length; ++i) {
         ast_var_decl_t *param = ct_list_value(special_fn->params, i);
         if (!declares_callback(param->type)) continue;
-        if (!callback_args) {
+        if (!callback_base) {
             special_fn->callback_template = tpl_fn;
             break;
         }
         ast_expr_t *arg = ct_list_value(callback_args, i);
-        if (callback_type(arg->type)) param->type = arg->type;
+        if (callback_type(arg->type)) param->type = type_stored(arg->type);
     }
 
     // rewrite special fn
@@ -2636,22 +2839,22 @@ static ast_fndef_t *specialize_fn(module_t *m, ast_fndef_t *base, char *symbol_n
 
     // 注册到全局符号表(还未基于 args_hash infer + reduction)
     assert(!special_fn->is_local);
-    symbol_table_set_module(special_fn->symbol_name, SYMBOL_FN, special_fn, special_fn->module, special_fn->is_pub);
+    infer_add_symbol(symbol_table_put(special_fn->symbol_name, SYMBOL_FN, special_fn, false, special_fn->module,
+                                      special_fn->is_pub));
     // 下面的 infer_fn_decl 会进行 special_fn->type 的类型推导
     special_fn->type.status = REDUCTION_STATUS_UNDO;
 
     // 基于 args_table 进行类型特化，包含 special_fn 和 child
     stack_push(m->infer_type_args_stack, special_fn->generics_args_table);
     infer_fn_decl(m, special_fn, type_kind_new(TYPE_UNKNOWN));
-    if (callback_args && base->type.fn->env) {
+    if (callback_base && callback_base->type.fn->env) {
         // A specialized local callback uses the original fields with its own entry.
-        special_fn->captures = base->captures;
-        special_fn->type.fn->env = COPY_NEW(type_struct_t, base->type.fn->env);
+        special_fn->captures = callback_base->captures;
+        special_fn->type.fn->env = COPY_NEW(type_struct_t, callback_base->type.fn->env);
         special_fn->type.fn->env->ident = symbol_name;
         special_fn->type = reduction_type(m, special_fn->type);
     }
-    assert(m->temp_worklist);
-    linked_push(m->temp_worklist, special_fn);
+    infer_add_fn(m, special_fn);
 
     for (int k = 0; k < special_fn->local_children->count; ++k) {
         ast_fndef_t *child = special_fn->local_children->take[k];
@@ -2659,11 +2862,16 @@ static ast_fndef_t *specialize_fn(module_t *m, ast_fndef_t *base, char *symbol_n
         child->generics_args_table = args_table;
         child->generics_args_hash = args_hash;
         child->symbol_name = str_connect_by(child->symbol_name, args_hash, GEN_REWRITE_SEPARATOR);
-        symbol_table_set(child->symbol_name, SYMBOL_FN, child, true);
+        infer_add_symbol(symbol_table_put(child->symbol_name, SYMBOL_FN, child, true, NULL, true));
     }
 
     stack_pop(m->infer_type_args_stack);
 
+    infer_log = log;
+    special_fn->infer.special_by = NULL;
+    atomic_store_explicit(&special_fn->infer.special_made, true, memory_order_release);
+    infer_unlock();
+    infer_add_log(special_fn->infer.special_log);
     return special_fn;
 }
 
@@ -2971,6 +3179,8 @@ static type_fn_t *infer_impl_call_rewrite(module_t *m, ast_call_t *call, type_t 
             if (s) {
                 // 调整原始 extract_type 为 builtin type
                 if (select_left_type.kind == TYPE_REF || select_left_type.kind == TYPE_PTR) {
+                    // a pointer of its own, the declaration of the receiver has the other one
+                    self_arg->type.ptr = NEW(type_ptr_t);
                     self_arg->type.ptr->value_type = builtin_type;
                 } else {
                     self_arg->type = builtin_type;
@@ -3276,7 +3486,7 @@ static void infer_vardef(module_t *m, ast_vardef_stmt_t *stmt) {
 }
 
 static void infer_global_assign(module_t *m, ast_global_assign_stmt_t *stmt) {
-    stmt->var_decl->type = reduction_type(m, stmt->var_decl->type);
+    reduction_at(m, &stmt->var_decl->type);
     type_t right_type = infer_right_expr(m, &stmt->right, stmt->var_decl->type);
 
     // left type
@@ -4011,10 +4221,11 @@ static ast_expr_t as_to_interface(module_t *m, ast_expr_t *expr, type_t interfac
     if (src_type.args && src_type.args->length) {
         ast_as_expr_t *as = cast.value;
         ast_call_t call = {.generics_args = src_type.args};
+        struct sc_map_sv methods = typedef_stmt->method_table; // a lookup writes to the map
         for (int i = 0; i < iface->elements->length; ++i) {
             type_t *element = ct_list_value(iface->elements, i);
             char *name = impl_symbol_name_new(src_type.ident, element->fn->fn_name);
-            ast_fndef_t *method = sc_map_get_sv(&typedef_stmt->method_table, name);
+            ast_fndef_t *method = sc_map_get_sv(&methods, name);
             assert(method);
             if (!method->is_generics) continue;
             ast_fndef_t *impl = generics_special_fn(m, &call, type_kind_new(TYPE_UNKNOWN), method);
@@ -4122,6 +4333,36 @@ type_t infer_global_expr(module_t *m, ast_expr_t *expr, type_t target_type) {
     return result;
 }
 
+static bool type_is_laid_out(type_t *t) {
+    type_laid_out_t *l = t->laid_out;
+    return l && t->status == REDUCTION_STATUS_DONE && l->value == t->value && l->kind == t->kind && l->ident == t->ident &&
+           l->ident_kind == t->ident_kind && l->args == t->args && l->in_heap == t->in_heap &&
+           (t->kind != TYPE_FN || l->env == t->fn->env);
+}
+
+// Reduces a type in its place. One that other fns read at the same time is reduced already and is not written again.
+static void reduction_at(module_t *m, type_t *t) {
+    if (type_is_laid_out(t)) {
+        return;
+    }
+    type_t reduced = reduction_type(m, *t);
+    if (memcmp(&reduced, t, sizeof(type_t)) != 0) {
+        *t = reduced;
+    }
+}
+
+// the same for a type inside of another one
+static void reduction_element(module_t *m, type_t *t, struct sc_map_s64 *visited) {
+    type_t element = type_stored(*t);
+    if (element.in_heap == t->in_heap && type_is_laid_out(t)) {
+        return;
+    }
+    element = reduction_type_visited(m, element, visited);
+    if (memcmp(&element, t, sizeof(type_t)) != 0) {
+        *t = element;
+    }
+}
+
 static type_t reduction_struct(module_t *m, type_t t, struct sc_map_s64 *visited) {
     INFER_ASSERTF(t.kind == TYPE_STRUCT, "type kind=%s unexpect", type_format(t));
 
@@ -4131,7 +4372,7 @@ static type_t reduction_struct(module_t *m, type_t t, struct sc_map_s64 *visited
         struct_property_t *p = ct_list_value(s->properties, i);
 
         if (p->type.kind != TYPE_UNKNOWN) {
-            p->type = reduction_type_visited(m, p->type, visited);
+            reduction_element(m, &p->type, visited);
         }
 
         if (p->right) {
@@ -4158,13 +4399,13 @@ static type_t reduction_struct(module_t *m, type_t t, struct sc_map_s64 *visited
 static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *visited) {
     if (t.kind == TYPE_REF || t.kind == TYPE_PTR) {
         type_ptr_t *type_pointer = t.ptr;
-        type_pointer->value_type = reduction_type_visited(m, type_pointer->value_type, visited);
+        reduction_element(m, &type_pointer->value_type, visited);
         return t;
     }
 
     if (t.kind == TYPE_ARR) {
         type_array_t *type_array = t.array;
-        type_array->element_type = reduction_type_visited(m, type_array->element_type, visited);
+        reduction_element(m, &type_array->element_type, visited);
 
         // not impl
 
@@ -4175,7 +4416,7 @@ static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *v
         // nothing else rejects a chan type in .x, every chan method lives in chan.n
         INFER_ASSERTF(!m->is_x, "chan is not supported in .x");
         type_chan_t *type_chan = t.chan;
-        type_chan->element_type = reduction_type_visited(m, type_chan->element_type, visited);
+        reduction_element(m, &type_chan->element_type, visited);
 
 
         t.ident_kind = TYPE_IDENT_BUILTIN;
@@ -4188,7 +4429,7 @@ static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *v
 
     if (t.kind == TYPE_VEC) {
         type_vec_t *type_vec = t.vec;
-        type_vec->element_type = reduction_type_visited(m, type_vec->element_type, visited);
+        reduction_element(m, &type_vec->element_type, visited);
 
         // vec.len 都是 impl fn 实现，但是如果是 type my_vec = [int] 这样的实现，impl_ident 应该使用默认的 ident。
         t.ident_kind = TYPE_IDENT_BUILTIN;
@@ -4200,8 +4441,8 @@ static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *v
     }
 
     if (t.kind == TYPE_MAP) {
-        t.map->key_type = reduction_type_visited(m, t.map->key_type, visited);
-        t.map->value_type = reduction_type_visited(m, t.map->value_type, visited);
+        reduction_element(m, &t.map->key_type, visited);
+        reduction_element(m, &t.map->value_type, visited);
         t.ident_kind = TYPE_IDENT_BUILTIN;
         t.ident = type_kind_str[TYPE_MAP];
         t.args = ct_list_new(sizeof(type_t));
@@ -4213,7 +4454,7 @@ static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *v
     }
 
     if (t.kind == TYPE_SET) {
-        t.set->element_type = reduction_type_visited(m, t.set->element_type, visited);
+        reduction_element(m, &t.set->element_type, visited);
         t.ident_kind = TYPE_IDENT_BUILTIN;
         t.ident = type_kind_str[TYPE_SET];
         t.args = ct_list_new(sizeof(type_t));
@@ -4227,18 +4468,18 @@ static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *v
         INFER_ASSERTF(tuple->elements->length > 0, "tuple element empty");
         for (int i = 0; i < tuple->elements->length; ++i) {
             type_t *element = ct_list_value(tuple->elements, i);
-            *element = reduction_type_visited(m, *element, visited);
+            reduction_element(m, element, visited);
         }
         return t;
     }
 
     if (t.kind == TYPE_FN) {
         type_fn_t *fn = t.fn;
-        fn->return_type = reduction_type_visited(m, fn->return_type, visited);
+        reduction_element(m, &fn->return_type, visited);
         infer_errable_return(m, fn);
         for (int i = 0; i < fn->param_types->length; ++i) {
             type_t *formal_type = ct_list_value(fn->param_types, i);
-            *formal_type = reduction_type_visited(m, *formal_type, visited);
+            reduction_element(m, formal_type, visited);
         }
 
         return t;
@@ -4269,16 +4510,10 @@ static type_t reduction_complex_type(module_t *m, type_t t, struct sc_map_s64 *v
  * custom_type 此时就是一个 typedef ident
  * @param m
  * @param t
+ * @param typedef_stmt the typedef t names
  * @return
  */
-static type_t reduction_type_ident(module_t *m, type_t t, struct sc_map_s64 *visited) {
-    symbol_t *symbol = symbol_table_get(t.ident);
-    INFER_ASSERTF(symbol, "typedef '%s' not found", t.ident);
-    INFER_ASSERTF(symbol->type == SYMBOL_TYPE, "'%s' is not a type", symbol->ident);
-
-    // 此时的 symbol 可能是其他 module 中声明的符号
-    ast_typedef_stmt_t *typedef_stmt = symbol->ast_value;
-
+static type_t reduction_typedef(module_t *m, type_t t, ast_typedef_stmt_t *typedef_stmt, struct sc_map_s64 *visited) {
     if (!typedef_stmt->params) {
         INFER_ASSERTF(t.args == NULL, "typedef '%s' args mismatch", t.ident);
         // 检查右值是否 reduce 完成
@@ -4317,7 +4552,7 @@ static type_t reduction_type_ident(module_t *m, type_t t, struct sc_map_s64 *vis
         table_t *args_table = table_new();
         for (int i = 0; i < t.args->length; ++i) {
             type_t *arg = ct_list_value(t.args, i);
-            *arg = reduction_type_visited(m, *arg, visited);
+            reduction_element(m, arg, visited);
 
             ast_generics_param_t *param = ct_list_value(typedef_stmt->params, i);
 
@@ -4362,7 +4597,13 @@ static type_t reduction_type_ident(module_t *m, type_t t, struct sc_map_s64 *vis
         typedef_stmt->type_expr.ident = t.ident;
     }
 
+    // Where the typedef comes up again below, it is reduced again as a part of the type around it.
+    infer_log_t *log = infer_log;
+    if (log && !typedef_stmt->infer_log) {
+        infer_log = typedef_stmt->infer_log = NEW(infer_log_t);
+    }
     typedef_stmt->type_expr = reduction_type_visited(m, typedef_stmt->type_expr, visited);
+    infer_log = log;
 
     type_t right_type_expr = type_copy(m, typedef_stmt->type_expr);
     t.kind = right_type_expr.kind;
@@ -4373,12 +4614,27 @@ static type_t reduction_type_ident(module_t *m, type_t t, struct sc_map_s64 *vis
     return t;
 }
 
+static type_t reduction_type_ident(module_t *m, type_t t, struct sc_map_s64 *visited) {
+    symbol_t *symbol = symbol_table_get(t.ident);
+    INFER_ASSERTF(symbol, "typedef '%s' not found", t.ident);
+    INFER_ASSERTF(symbol->type == SYMBOL_TYPE, "'%s' is not a type", symbol->ident);
+
+    // 此时的 symbol 可能是其他 module 中声明的符号
+    ast_typedef_stmt_t *typedef_stmt = symbol->ast_value;
+    bool is_unreduced = typedef_stmt->is_unreduced;
+    if (is_unreduced) infer_lock();
+    t = reduction_typedef(m, t, typedef_stmt, visited);
+    if (is_unreduced) infer_unlock();
+    infer_add_log(typedef_stmt->infer_log);
+    return t;
+}
+
 static type_t reduction_tagged_union_type(module_t *m, type_t t, struct sc_map_s64 *visited) {
     type_tagged_union_t *tagged_union = t.tagged_union;
 
     for (int i = 0; i < tagged_union->elements->length; ++i) {
         tagged_union_element_t *temp = ct_list_value(tagged_union->elements, i);
-        temp->type = reduction_type_visited(m, temp->type, visited);
+        reduction_element(m, &temp->type, visited);
     }
 
     return t;
@@ -4392,7 +4648,7 @@ static type_t reduction_union_type(module_t *m, type_t t, struct sc_map_s64 *vis
 
     for (int i = 0; i < t.union_->elements->length; ++i) {
         type_t *temp = ct_list_value(t.union_->elements, i);
-        *temp = reduction_type_visited(m, *temp, visited);
+        reduction_element(m, temp, visited);
     }
 
     return t;
@@ -4400,7 +4656,7 @@ static type_t reduction_union_type(module_t *m, type_t t, struct sc_map_s64 *vis
 
 static type_t reduction_enum(module_t *m, type_t t, struct sc_map_s64 *visited) {
     type_enum_t *enum_type = t.enum_;
-    enum_type->element_type = reduction_type_visited(m, enum_type->element_type, visited);
+    reduction_element(m, &enum_type->element_type, visited);
 
     // enum 只支持 integer 类型作为 discriminant
     INFER_ASSERTF(is_integer(enum_type->element_type.kind),
@@ -4428,12 +4684,13 @@ static type_t reduction_enum(module_t *m, type_t t, struct sc_map_s64 *visited) 
             INFER_ASSERTF(is_integer(literal->kind),
                           "enum member '%s' value must be a integer literal", prop->name);
 
-            prop->value = atoll(literal->value);
-            auto_value = prop->value + 1;
-        } else {
-            // 没有显式值，使用自动递增值
-            prop->value = auto_value++;
+            auto_value = atoll(literal->value);
         }
+        // 没有显式值，使用自动递增值
+        if (prop->value != auto_value) {
+            prop->value = auto_value;
+        }
+        auto_value++;
     }
 
     return t;
@@ -4445,20 +4702,20 @@ static type_t reduction_interface(module_t *m, type_t t, struct sc_map_s64 *visi
 
     for (int i = 0; i < type_interface->elements->length; ++i) {
         type_t *temp = ct_list_value(type_interface->elements, i);
-        *temp = reduction_type_visited(m, *temp, visited);
+        reduction_element(m, temp, visited);
     }
 
     if (type_interface->alloc_types && type_interface->alloc_types->length > 0) {
         for (int i = 0; i < type_interface->alloc_types->length; ++i) {
             type_t *alloc_type = ct_list_value(type_interface->alloc_types, i);
-            *alloc_type = reduction_type_visited(m, *alloc_type, visited);
+            reduction_element(m, alloc_type, visited);
         }
     }
 
     if (type_interface->deny_types && type_interface->deny_types->length > 0) {
         for (int i = 0; i < type_interface->deny_types->length; ++i) {
             type_t *deny_type = ct_list_value(type_interface->deny_types, i);
-            *deny_type = reduction_type_visited(m, *deny_type, visited);
+            reduction_element(m, deny_type, visited);
         }
     }
 
@@ -4471,13 +4728,6 @@ type_t reduction_type(module_t *m, type_t t) {
     t = reduction_type_visited(m, t, &visited);
     sc_map_term_s64(&visited);
     return t;
-}
-
-static bool type_is_laid_out(type_t *t) {
-    type_laid_out_t *l = t->laid_out;
-    return l && t->status == REDUCTION_STATUS_DONE && l->value == t->value && l->kind == t->kind && l->ident == t->ident &&
-           l->ident_kind == t->ident_kind && l->args == t->args && l->in_heap == t->in_heap &&
-           (t->kind != TYPE_FN || l->env == t->fn->env);
 }
 
 static type_t reduction_type_visited(module_t *m, type_t t, struct sc_map_s64 *visited) {
@@ -4584,7 +4834,7 @@ STATUS_DONE:
 
     // 固定数组的大小暂时禁止超过 64KB, 如果需要超过 64 KB 可以使用 vec?
     // 如果 array 超过 64KB 则在堆上进行分配
-    if (t.kind == TYPE_ARR && t.storage_size > (64 * 1024)) {
+    if (t.kind == TYPE_ARR && t.storage_size > TYPE_ARR_STACK_MAX) {
         t.in_heap = true;
     }
 
@@ -4601,7 +4851,7 @@ STATUS_DONE:
     }
 
     if (type_can_size(t)) {
-        ct_register_rtype(t);
+        infer_add_rtype(t);
         t.laid_out = NEW(type_laid_out_t);
         *t.laid_out = (type_laid_out_t) {
                 .ident = t.ident,
@@ -4758,6 +5008,7 @@ static type_t infer_fn_decl(module_t *m, ast_fndef_t *fndef, type_t target_type)
 
     // 冗余一份，方便计算使用
     fndef->type = result;
+    fndef->infer.returns_fn = fndef->return_type.kind == TYPE_FN && fndef->body;
     return result;
 }
 
@@ -4844,7 +5095,7 @@ static type_t infer_asm_known_type(module_t *m, ast_expr_t *expr) {
             if (decl->type.kind == TYPE_UNKNOWN) {
                 return asm_unknown_type();
             }
-            decl->type = reduction_type(m, decl->type);
+            reduction_at(m, &decl->type);
             return decl->type;
         }
         case AST_EXPR_ASM_REG:
@@ -5582,37 +5833,29 @@ static void infer_captures(module_t *m, ast_fndef_t *fn) {
     fn->type = reduction_type(m, fn->type);
 }
 
-// The caller needs a factory's concrete return ABI before inferring its own locals.
-static void infer_factory(module_t *caller, ast_fndef_t *fn) {
-    if (fn->return_type.kind != TYPE_FN || fn->body_inferred || !fn->body) return;
-    module_t *m = fn->module;
-    ast_fndef_t *parent = m->current_fn;
-    linked_t *worklist = m->temp_worklist;
-    char *path = m->rel_path;
-    int line = m->current_line, column = m->current_column;
-    void *fake = m->fake_stmt_expr;
-    m->fake_stmt_expr = NULL;
-    m->temp_worklist = caller->temp_worklist;
-    if (fn->generics_args_table) stack_push(m->infer_type_args_stack, fn->generics_args_table);
-    infer_fndef(m, fn);
-    if (fn->generics_args_table) stack_pop(m->infer_type_args_stack);
-    m->current_fn = parent;
-    m->temp_worklist = worklist;
-    m->rel_path = path;
-    m->current_line = line;
-    m->current_column = column;
-    m->fake_stmt_expr = fake;
+// m for the work on one fn, which has its own place in the source, type arguments and errors
+static module_t *infer_view(module_t *m, linked_t *worklist) {
+    module_t *view = COPY_NEW(module_t, m);
+    view->errors = slice_new();
+    view->infer_type_args_stack = stack_new();
+    view->temp_worklist = worklist;
+    view->current_fn = NULL;
+    view->fake_stmt_expr = NULL;
+    view->current_macro = NULL;
+    return view;
 }
 
-static void infer_fndef(module_t *m, ast_fndef_t *fn) {
-    if (fn->body_inferred) return;
-    fn->body_inferred = true;
+static void infer_fn_body(ast_fndef_t *fn, linked_t *worklist) {
+    module_t *m = infer_view(fn->module, worklist);
+    if (fn->generics_args_table) {
+        stack_push(m->infer_type_args_stack, fn->generics_args_table);
+    }
+
     // a module may consist of several source parts, so error paths follow the file declaring this fn
     if (fn->rel_path) {
         m->rel_path = fn->rel_path;
     }
 
-    assert(m);
     assert(fn->type.kind == TYPE_FN && fn->type.status == REDUCTION_STATUS_DONE);
     m->current_fn = fn;
     m->current_line = fn->line;
@@ -5629,6 +5872,44 @@ static void infer_fndef(module_t *m, ast_fndef_t *fn) {
         infer_asm_body(m, fn);
     } else if (fn->body) {
         infer_body(m, fn->body);
+    }
+}
+
+// The specialized fns it needs go to worklist, or into the log
+static void infer_fndef(ast_fndef_t *fn, linked_t *worklist) {
+    if (!fn->infer.returns_fn) {
+        if (!fn->body_inferred) {
+            fn->body_inferred = true;
+            infer_fn_body(fn, worklist);
+        }
+        return;
+    }
+
+    infer_lock();
+    if (infer_was_left(fn->infer.body_by)) {
+        // whoever needs the body has the error that is in it
+        error_module = fn->infer.body_by->failed;
+        longjmp(*error_catch, 1);
+    }
+    if (!fn->body_inferred) {
+        fn->body_inferred = true;
+        fn->infer.body_by = infer_item;
+        infer_log_t *log = infer_log;
+        if (log) {
+            infer_log = fn->infer.body_log = NEW(infer_log_t);
+        }
+        infer_fn_body(fn, worklist);
+        infer_log = log;
+        fn->infer.body_by = NULL;
+    }
+    infer_add_log(fn->infer.body_log);
+    infer_unlock();
+}
+
+// The caller needs a factory's concrete return ABI before inferring its own locals.
+static void infer_factory(module_t *caller, ast_fndef_t *fn) {
+    if (fn->infer.returns_fn) {
+        infer_fndef(fn, caller->temp_worklist);
     }
 }
 
@@ -5662,68 +5943,192 @@ void pre_infer(module_t *m) {
     // - TODO 遍历 all typedefs 进行处理, 包括 reduction + rtype push.
 }
 
-void infer(module_t *m) {
-    m->current_fn = NULL;
-    m->current_line = 0;
-    m->current_column = 0;
+typedef struct {
+    module_t *module;
+    ast_typedef_stmt_t *typedef_stmt;
+} infer_typedef_t;
 
-    linked_t *infer_worklist = m->temp_worklist;
+static void infer_typedef(void *arg) {
+    infer_typedef_t *work = arg;
+    module_t *m = infer_view(work->module, NULL);
 
-    // infer_worklist
-    // - 遍历所有 fndef 进行处理, 包含 global 和 local fn
+    // the default value of a field may call a fn or have a match, which look at the fn they are in
+    ast_fndef_t *fn = ast_fndef_new(m, 0, 0);
+    fn->fn_name = work->typedef_stmt->ident;
+    fn->return_type = type_kind_new(TYPE_VOID);
+    fn->type = type_new(TYPE_FN, NEW(type_fn_t));
+    fn->type.fn->return_type = fn->return_type;
+    m->current_fn = fn;
+
+    reduction_type(m, type_ident_new(work->typedef_stmt->ident, TYPE_IDENT_DEF));
+}
+
+// A typedef with an error is left for the fns that name it, there may be none.
+static void infer_typedefs(slice_t *modules) {
+    for (int i = modules->count - 1; i >= 0; --i) {
+        module_t *m = modules->take[i];
+        for (int j = 0; j < m->ast_typedefs->count; ++j) {
+            ast_typedef_stmt_t *typedef_stmt = m->ast_typedefs->take[j];
+            // the typedefs inside of a fn belong to the fn
+            if (typedef_stmt->params || typedef_stmt->type_expr.status == REDUCTION_STATUS_DONE ||
+                symbol_table_get_noref(typedef_stmt->ident)->is_local) {
+                continue;
+            }
+            infer_typedef_t work = {.module = m, .typedef_stmt = typedef_stmt};
+            infer_run(NEW(infer_item_t), infer_typedef, &work);
+            typedef_stmt->is_unreduced = typedef_stmt->type_expr.status != REDUCTION_STATUS_DONE;
+        }
+    }
+}
+
+static void infer_global_type(void *arg) {
+    infer_item_t *item = arg;
+    reduction_at(infer_view(item->module, NULL), &item->global_var->var_decl.type);
+}
+
+static void infer_item_work(void *arg) {
+    infer_item_t *item = arg;
+    if (item->global_var) {
+        global_eval(infer_view(item->module, NULL), item->global_var);
+        return;
+    }
+
+    ast_fndef_t *fn = item->fn;
+    infer_fndef(fn, NULL);
+    for (int i = 0; i < fn->local_children->count; ++i) {
+        ast_fndef_t *child = fn->local_children->take[i];
+        // Only the selected coroutine wrapper and its children are inferred at the creation site.
+        if (child->type.status == REDUCTION_STATUS_DONE) {
+            infer_fndef(child, NULL);
+        }
+    }
+}
+
+static void infer_item_run(void *ctx, int i) {
+    infer_item_t *item = ((infer_item_t **) ctx)[i];
+    infer_run(item, infer_item_work, item);
+}
+
+/**
+ * The global vars of all modules, in the order of the program. The fns read their types only, so the initializers, large
+ * tables among them, are worked out beside the fns. Those that give their var its type are done at once.
+ */
+static infer_item_t *infer_global_vars(slice_t *modules, slice_t *items) {
+    int count = 0;
+    SLICE_FOR(modules) {
+        count += ((module_t *) SLICE_VALUE(modules))->global_vardef->count;
+    }
+    infer_item_t *globals = mallocz(sizeof(infer_item_t) * (count + 1));
+
+    infer_item_t *item = globals;
+    for (int i = modules->count - 1; i >= 0; --i) {
+        module_t *m = modules->take[i];
+        for (int j = 0; j < m->global_vardef->count; ++j, ++item) {
+            item->module = m;
+            item->global_var = m->global_vardef->take[j];
+            // an error in the type comes up again with the initializer
+            infer_run(item, infer_global_type, item);
+            if (item->failed || item->global_var->var_decl.type.kind == TYPE_UNKNOWN) {
+                item->failed = NULL;
+                infer_run(item, infer_item_work, item);
+            } else {
+                slice_push(items, item);
+            }
+        }
+    }
+    return globals;
+}
+
+// the fns whose bodies are to be inferred: those specialized so far and the ones of the source
+static linked_t *infer_worklist(module_t *m) {
     // - 跳过来自其他 module infer 产生的泛型特化函数(已经完成 infer，直接保留)
-    slice_t *already_inferred = slice_new();
+    slice_t *inferred = slice_new();
     for (int i = 0; i < m->ast_fndefs->count; ++i) {
         ast_fndef_t *fn = m->ast_fndefs->take[i];
         if (fn->is_generics) {
             continue;
         }
 
-        // 泛型特化函数已经在其他 module 的 infer 中完成了推断，不需要再次 infer
         if (fn->generics_args_hash) {
-            slice_push(already_inferred, fn);
+            slice_push(inferred, fn);
             continue;
         }
 
         // 已经进行了 pre infer 了
         assert(fn->type.kind == TYPE_FN);
-
-        linked_push(infer_worklist, fn);
+        linked_push(m->temp_worklist, fn);
     }
+    m->ast_fndefs = inferred;
+    return m->temp_worklist;
+}
 
-    m->ast_fndefs = slice_new();
-    // 保留已经完成 infer 的泛型特化函数
-    for (int i = 0; i < already_inferred->count; ++i) {
-        slice_push(m->ast_fndefs, already_inferred->take[i]);
-    }
-
-
-    // 开始进行 infer, worklist 必须是当前的 infer_worklist
-    // infer 过程中如果调用的函数是一个泛型的函数，则需要根据泛型参数进行泛型函数生成，此时的目标泛型函数可能是其他 module 的函数
-    // 所以使用 fn-> 对应的 module 进行 infer，而不是使用固定的 module
-    while (infer_worklist->count > 0) {
-        ast_fndef_t *fn = linked_pop(infer_worklist);
-
-        if (fn->generics_args_table) {
-            stack_push(fn->module->infer_type_args_stack, fn->generics_args_table);
+/**
+ * Gives the program what the fns in the worklist of a module added, in the order one thread would have inferred them:
+ * from front to back, a fn that is specialized on the way comes at the end. ast_fndefs of a module gets the fns in that
+ * order too, those specialized from it by other modules included.
+ */
+static void infer_merge(linked_t *worklist) {
+    while (worklist->count > 0) {
+        ast_fndef_t *fn = linked_pop(worklist);
+        infer_item_t *item = fn->infer.item;
+        infer_replay(&item->log, worklist);
+        if (item->failed) {
+            dump_errors_exit(item->failed);
         }
 
-        fn->module->temp_worklist = infer_worklist; // temp_worklist 和 infer_worklist 都是指针指向同一片数据，这也是 worklist 存在的意义
-        infer_fndef(fn->module, fn);
         slice_push(fn->module->ast_fndefs, fn);
-
-        for (int j = 0; j < fn->local_children->count; ++j) {
-            ast_fndef_t *child = fn->local_children->take[j];
-            // Only the selected coroutine wrapper and its children are inferred at the creation site.
-            if (child->type.status != REDUCTION_STATUS_DONE) continue;
-            child->module->temp_worklist = infer_worklist;
-            infer_fndef(child->module, child);
-
-            slice_push(fn->module->ast_fndefs, child);
+        for (int i = 0; i < fn->local_children->count; ++i) {
+            ast_fndef_t *child = fn->local_children->take[i];
+            if (child->type.status == REDUCTION_STATUS_DONE) {
+                slice_push(fn->module->ast_fndefs, child);
+            }
         }
+    }
+}
 
-        if (fn->generics_args_table) {
-            stack_pop(fn->module->infer_type_args_stack);
+/**
+ * 对全局变量做编译期求值与内存布局初始化, 遍历所有 fndef 进行处理, 包含 global 和 local fn
+ * module 基于广度 import 进入，倒叙遍历解决依赖问题
+ */
+void infer_modules(slice_t *modules) {
+    infer_specials = slice_new();
+    infer_typedefs(modules);
+
+    slice_t *items = slice_new();
+    infer_item_t *globals = infer_global_vars(modules, items);
+
+    slice_t *fns = slice_new();
+    linked_t **worklists = mallocz(sizeof(linked_t *) * modules->count);
+    for (int i = modules->count - 1; i >= 0; --i) {
+        worklists[i] = infer_worklist(modules->take[i]);
+        LINKED_FOR(worklists[i]) {
+            slice_push(fns, LINKED_VALUE());
         }
+    }
+    slice_concat(fns, infer_specials);
+
+    // the fns that are specialized on the way are next
+    while (fns->count > 0 || items->count > 0) {
+        SLICE_FOR(fns) {
+            infer_item_t *item = NEW(infer_item_t);
+            item->fn = SLICE_VALUE(fns);
+            item->fn->infer.item = item;
+            slice_push(items, item);
+        }
+        infer_specials = slice_new();
+        parallel_for(items->count, infer_item_run, items->take);
+        items = slice_new();
+        fns = infer_specials;
+    }
+
+    for (int i = modules->count - 1; i >= 0; --i) {
+        module_t *m = modules->take[i];
+        for (int j = 0; j < m->global_vardef->count; ++j, ++globals) {
+            infer_replay(&globals->log, worklists[i]);
+            if (globals->failed) {
+                dump_errors_exit(globals->failed);
+            }
+        }
+        infer_merge(worklists[i]);
     }
 }

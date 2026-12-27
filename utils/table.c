@@ -10,7 +10,7 @@ void table_init(table_t *t) {
 
 
 // FxHash of rustc, a word of the key at a time
-static uint32_t table_hash(const char *key, size_t len) {
+uint32_t table_hash(const char *key, size_t len) {
     const uint64_t k = 0x517cc1b727220a95ULL;
     uint64_t hash = len;
     uint64_t word;

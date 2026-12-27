@@ -309,6 +309,11 @@ struct module_t {
     string object_file;
 };
 
+// the module of m, which may be the copy of it a thread works on
+static inline module_t *module_self(module_t *m) {
+    return m->current_source ? m->current_source->module : m;
+}
+
 /**
  * 遍历期间，block 第一次被访问时打上 visited 标识
  * 当 block 的所有 succs 被遍历后，该块同时被标记为 active
