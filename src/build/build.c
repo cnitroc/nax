@@ -706,6 +706,7 @@ static void ld_elf_exe(slice_t *modules, char *ldflags) {
     options.entry_symbol = "_start";
     options.pie = false;
     options.adhoc_codesign = false;
+    options.dead_strip = true;
 
     if (BUILD_ARCH == ARCH_ARM64) {
         options.arch = LD_ARCH_ARM64;
@@ -951,7 +952,7 @@ static void custom_ld_elf_exe(slice_t *modules, char *use_ld, char *ldflags) {
     char *output = path_join(TEMP_DIR, LINKER_OUTPUT);
     char cmd[8192];
 
-    char *no_warning = "--no-warn-mismatch --no-warn-search-mismatch";
+    char *no_warning = "--no-warn-mismatch --no-warn-search-mismatch --gc-sections";
 
     // 对于 ELF 格式，链接命令格式不同于 Mach-O
     // 当链接了 -lc 时，将 objects_file 和 libs_str 提取到 ldflags 的前面
@@ -1270,6 +1271,7 @@ static void ld_mach_exe(slice_t *modules, char *ldflags) {
     ld_options_init(&options);
     options.output_path = BUILD_OUTPUT;
     options.entry_symbol = LD_ENTRY;
+    options.dead_strip = true;
     options.diagnostic = ld_diagnostic;
     options.min_os_version = ld_macos_version(11, 0, 0);
 

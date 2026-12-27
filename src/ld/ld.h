@@ -72,6 +72,8 @@ typedef struct {
     bool objc_load;
     /* -s: no names of definitions in the symbol table. */
     bool strip;
+    /* -dead_strip, --gc-sections: what nothing reaches from the entry is left out. */
+    bool dead_strip;
     /* -no_exported_symbols, as in ld64: nothing the program defines is found by dlsym. */
     bool no_exported_symbols;
 

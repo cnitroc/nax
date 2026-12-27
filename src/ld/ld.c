@@ -370,6 +370,14 @@ static int ld_parse_flag_token(ld_options_t *options, const char *token, const c
         options->strip = true;
         return LD_OK;
     }
+    if (strcmp(token, "-dead_strip") == 0 || strcmp(token, "--gc-sections") == 0) {
+        options->dead_strip = true;
+        return LD_OK;
+    }
+    if (strcmp(token, "--no-gc-sections") == 0) {
+        options->dead_strip = false;
+        return LD_OK;
+    }
     if (strcmp(token, "-no_exported_symbols") == 0) {
         if (options->os != LD_OS_DARWIN) return LD_UNSUPPORTED;
         options->no_exported_symbols = true;
@@ -560,6 +568,8 @@ static void ld_context_deinit(ld_context_t *ctx) {
         ld_object_t *object = ctx->objects.items[i];
         free(object->member_name);
         free(object->sections);
+        free(object->section_order);
+        free(object->piece_relocations);
         free(object->symbols);
         free(object);
     }
