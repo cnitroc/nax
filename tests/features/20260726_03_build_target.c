@@ -88,7 +88,7 @@ int main(void) {
     // a target module without a valid main must error
     // diagnostics use the real physical path while the module ident comes from package.toml.name
     assert_entry_error("nomain/nomain.n", "target_nomain",
-                       "20260726_03_build_target/nomain/nomain.n:5:15: fn 'main' is undeclared in module "
+                       "20260726_03_build_target/nomain/nomain.n:4:2: fn 'main' is undeclared in module "
                        "buildtarget.nomain\n");
 
     return 0;

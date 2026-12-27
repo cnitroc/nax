@@ -1,0 +1,51 @@
+=== test_const_of_module
+--- package.toml
+name = "modtest"
+version = "1.0.0"
+type = "bin"
+
+--- main.n
+import modtest.unit
+
+const BASE = 100
+const SUM = unit.DOUBLE + BASE
+
+fn main() {
+    println(unit.DOUBLE, SUM, unit.area(2), unit.LABEL)
+}
+
+--- unit/unit.n
+mod unit
+
+const BASE = 2
+const NEXT = BASE + 1
+pub const DOUBLE = NEXT * 2
+pub const LABEL = 'unit'
+
+pub fn area(int k):int {
+    const LOCAL = DOUBLE * 10
+    return LOCAL * k + BASE
+}
+
+--- output.txt
+6 106 122 unit
+
+=== test_const_cycle
+--- package.toml
+name = "modtest"
+version = "1.0.0"
+type = "bin"
+
+--- main.n
+const A = B + 1
+const B = A + 1
+
+fn main() {
+    println(A)
+}
+
+--- unit/unit.n
+mod unit
+
+--- output.txt
+nax-test/main.n:1:12:  const initialization cycle

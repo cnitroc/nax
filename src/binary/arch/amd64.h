@@ -722,17 +722,7 @@ static inline void elf_amd64_operation_encodings(elf_context_t *ctx, module_t *m
                         break;
                     }
 
-                    caller_t caller = {
-                            .data = c,
-                            .offset = fn_offset,
-                            .line = operation->line,
-                            .column = caller_column_encode(operation->column),
-                    };
-                    if (call_target) {
-                        caller.target_name_offset = strtable_put(call_target);
-                    }
-
-                    ct_list_push(ct_caller_list, &caller);
+                    closure_call_site(c, fn_offset, operation->line, operation->column, call_target);
                 } while (0);
             }
         }
@@ -957,17 +947,7 @@ static void mach_amd64_operation_encodings(mach_context_t *ctx, slice_t *closure
                         break;
                     }
 
-                    caller_t caller = {
-                            .data = c,
-                            .offset = fn_offset,
-                            .line = operation->line,
-                            .column = caller_column_encode(operation->column),
-                    };
-                    if (call_target) {
-                        caller.target_name_offset = strtable_put(call_target);
-                    }
-
-                    ct_list_push(ct_caller_list, &caller);
+                    closure_call_site(c, fn_offset, operation->line, operation->column, call_target);
                 } while (0);
             }
         }

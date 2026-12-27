@@ -85,6 +85,13 @@ typedef struct {
     uint32_t alignment; // 符号的自然对齐，单位 byte；0 等同于 1
     uint8_t *value; // 符号值
     slice_t *relocs; // asm_global_reloc_t, the addresses in value, NULL when it has none
+
+    // a constant of an op or a vtable, until the closures that made it are merged: the module keeps one symbol for each
+    // content, see closure_symbols_merge
+    char *const_key; // names the content, NULL for any other symbol
+    bool is_vtable;
+    int const_names; // the names the closure had made when it needed the symbol
+    int const_strlen; // of a constant
 } asm_global_symbol_t;
 
 typedef struct {
@@ -175,6 +182,7 @@ typedef struct {
     slice_t *fn_list; // top-level fndefs in this file, bodies analyzed after declaration collection
 
     struct module_t *module; // the module this file is a part of
+    int temp_count; // the vars the parser made for the arguments of @async
 } source_file_t;
 
 /**
@@ -213,6 +221,7 @@ struct module_t {
     linked_t *token_list; // scanner 结果
 
     int var_unique_count; // 同一个 module 下到所有变量都会通过该 ident 附加唯一标识
+    int64_t *unnamed_unique_count; // the same for a module without an ident: all of them count together
 
     // parser
     parser_cursor_t p_cursor;
@@ -241,6 +250,8 @@ struct module_t {
     // analyzer
     analyzer_fndef_t *analyzer_current;
     ast_fndef_t *analyzer_global;
+    int analyzer_fn; // the number of analyzer_global in the program
+    int analyzer_locals; // how many names its locals have so far, see local_unique_ident
 
     // 编译器前端统一使用
     int current_line;
@@ -283,7 +294,7 @@ struct module_t {
 
     slice_t *ast_fndefs;
     slice_t *ast_typedefs;
-    linked_t *temp_worklist; // ast_fndef
+    linked_t *temp_worklist; // ast_fndef, the fns specialized so far whose bodies are to be inferred
 
     // closure_t
     slice_t *closures; // 包含 lir, 无论是 local 还是 global 都会在这里进行注册
@@ -299,6 +310,11 @@ struct module_t {
     // elf target.o
     string object_file;
 };
+
+// the module of m, which may be the copy of it a thread works on
+static inline module_t *module_self(module_t *m) {
+    return m->current_source->module;
+}
 
 /**
  * 遍历期间，block 第一次被访问时打上 visited 标识
@@ -335,17 +351,19 @@ typedef struct basic_block_t {
     int incoming_forward_count; // number of forward predecessors
     slice_t *loop_ends; // 仅 loop header 有这个值
 
-    slice_t *use;
-    slice_t *def;
     slice_t *live_out;
-    table_t *use_count; // peephole: var->ident -> use count (intptr_t)
-    table_t *reads_outside; // peephole: var->ident -> its reads in the other blocks of the fn
+    struct var_counts *use_count; // peephole: the reads of each var in the block
+    struct var_counts *reads_outside; // peephole: its reads in the other blocks of the fn
     slice_t *ssa_live_in; // ssa 阶段计算的精确 live in
     // 一个变量如果在当前块被使用，或者再当前块的后继块中被使用，则其属于入口活跃
     slice_t *alloc_live_in; // reg alloc interval build 阶段产生临时 live in，未计算循环产生的 live in 所以是不完整的
     // employer
-    slice_t *domers; // 当前块被哪些基本块管辖
-    struct basic_block_t *imm_domer; // 当前块的直接(最近)支配者
+    struct basic_block_t *imm_domer; // 当前块的直接(最近)支配者, NULL for the entry and a block nothing reaches
+    int rpo; // the place in a reverse postorder walk, from 1, 0 for a block nothing reaches
+    int dom_in; // when a walk of the dominator tree enters the block and when it leaves it
+    int dom_out;
+    uint32_t walk; // the last walk that came to the block, see lir_walk_new
+    bool back_edge_to; // ssa_opt: a loop header, a back edge goes to it
     slice_t *df;
     // employee
     slice_t *imm_domees; // 当前块直接支配了那些块，也就是哪些块已当前块作为最近支配块,其组成了支配者树
@@ -361,6 +379,7 @@ typedef struct basic_block_t {
 typedef struct {
     string ident; // ssa 后的新名称
     string old; // ssa 之前的名称
+    uint32_t id; // the number of ident among the vars of its closure, from 1, 0 until lir_var_id gives it one
 
     flag_t flag;
     type_t type;
@@ -626,6 +645,14 @@ typedef struct {
     lir_operand_t *operand; // the LIR_OPERAND_STACK of its slot
 } stack_agg_t;
 
+// a call the runtime can name in a trace, see callers_collect
+typedef struct {
+    uint64_t offset; // from the start of the fn to the end of the call
+    int line;
+    int column;
+    char *target;
+} call_site_t;
+
 /**
  * 1. cfg 需要专门构造一个结尾 basic block 么，用来处理函数返回值等？其一定位于 blocks[count - 1]
  * 形参有一条专门的指令 lir_formal 编译这条指令的时候处理形参即可
@@ -643,16 +670,21 @@ typedef struct closure_t {
     slice_t *var_defs;
     slice_t *blocks; // 根据解析顺序得到, 在 linear scan 时进行了排序
 
-    // ssa
-    slice_t *ssa_globals; // 存活周期 >= 2 个 basic block 的 var, 基于次进行最小限度的放置 phi
-    table_t *ssa_globals_table; // 存活周期 >= 2 个 basic block 的 var
-    table_t *ssa_var_blocks; // linked_t* var def in blocks， 一个 var 可以在多个 block 中进行重新定值
-    table_t *ssa_var_block_exists; // 是否已经添加过，避免 var+block_name 的重复添加
+    // the vars are numbered from 1, the passes keep what they know of a var in an array under its number: lir_var_id
+    table_t *var_ids; // ident -> number, of the vars ssa did not rename
+    uint32_t var_count;
+    uint32_t walk_count; // lir_walk_new
 
     table_t *match_has_ret; // 记录 match 表达式是否有返回值
 
     basic_block_t *entry; // 基本块入口, 指向 blocks[0]
-    table_t *interval_table; // key 包括 fixed register as 和 variable.ident
+    interval_t **intervals; // by lir_var_id, of the vars and of the registers under their names: interval_of
+    uint32_t intervals_cap;
+    interval_t *reg_intervals[UINT8_MAX]; // by alloc_id
+    linked_node **op_nodes; // by op id, the first op of its block after the id, see block_insert_mov
+    int op_nodes_count;
+    int *label_blocks; // by op id, the index of the block whose label has it, 0 for none: interval_free_until
+    int label_blocks_count;
     int interval_count; // 虚拟寄存器的偏移量 从 40 开始算，在这之前都是物理寄存器
 
     // 定义环境
@@ -682,12 +714,11 @@ typedef struct closure_t {
 
     // gc 使用
     int64_t stack_offset; // 用于栈区内存分配，基于 rbp 计算，值 > 0. rsp 在函数的入口点之前应该始终保持 16byte 对齐
-    slice_t *stack_vars; // 与栈增长顺序一致,随着栈的增长而填入, 其存储的值为 *lir_var_t
-
     int64_t call_stack_max_offset; // 用于函数调用时需要通过内存进行传递的参数, 多个函数调用取最大栈空间即可
     bitmap_t *stack_gc_bits;
     int safepoint_count; // the safepoints native made so far, each has its .preempt.N / .sp.end.N labels
     slice_t *stack_aggs; // stack_agg_t*, in the order lir_stack_alloc made them
+    slice_t *new_rtype_aggs; // the ones of a type that has no rtype yet, while linear runs on all cores. NULL after it
     table_t *stack_pins; // var ident before ssa -> the var, a & or an as anyptr took the address it points to
 
     // runtime 参数可能保存在 stack 也可能保存在 reg 中。
@@ -702,10 +733,24 @@ typedef struct closure_t {
 
     // refer module
     uint64_t text_count; // asm_operations 编译完成后占用的 count
+    list_t *call_sites; // call_site_t, in the order of the code
     slice_t *asm_operations; // 和架构相关, 首个 opcode 一定是 label
     slice_t *asm_build_temps; // 架构相关编译临时
     slice_t *asm_symbols; // asm_global_symbol_t
     table_t *local_imm_table;
+    table_t *const_table; // asm_global_symbol_t.const_key -> the symbol, of the constants and vtables of the closure
+
+    // what linear knows of the vars of the closure beside the symbol table, NULL as long as there is none
+    table_t *temp_symbols; // ident -> symbol_t, the vars linear made that an expression names
+    table_t *storages; // ident -> lir_var_t, the address of the stack slot (.x) or shared cell (.n) the var is in
+
+    int const_count;
+
+    // linear and the backend number the names they make per closure, the closures are compiled at the same time
+    int id; // of the closure in the build
+    int label_count;
+    int child_count; // the parts intervals were split into
+    int memcpy_count; // the loops native made for copies
 
     linked_t *temp_ops; // MIR pass 中需要插入到 first_block 开头的指令
     module_t *module;

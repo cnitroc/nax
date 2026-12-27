@@ -131,7 +131,11 @@ extern uint64_t ct_rtype_count; // 从 list 中提取而来
 extern uint8_t *ct_rtype_data;
 extern uint64_t ct_rtype_size; // rtype + gc_bits + element_kinds 的总数据量大小, sh_size 预申请需要该值，已经在 reflect_type 时计算完毕
 extern list_t *ct_rtype_list;
-extern table_t *ct_rtype_table; // 避免 rtype_vec 重复写入
+// open addressing by hash: the index in ct_rtype_list + 1, 0 is free. A lookup writes nothing, threads can look types
+// up at the same time as long as none is registered
+extern uint32_t *ct_rtype_slots;
+extern uint32_t ct_rtype_slots_cap; // a power of two
+extern bool ct_rtype_frozen; // the threads of the backend run: every type they need is registered
 
 // - errset
 extern slice_t *ct_errset_names; // display names, the errset with id i + 1 at index i
@@ -327,6 +331,36 @@ static inline uint64_t caller_column_encode(int column) {
         col |= (strtable_put(ct_inline_paths->take[file - 1]) + 1) << 32;
     }
     return col;
+}
+
+// a call at offset (the end of its instruction) in the code of c, target is NULL when it is not a symbol
+static inline void closure_call_site(closure_t *c, uint64_t offset, int line, int column, char *target) {
+    if (!c->call_sites) {
+        c->call_sites = ct_list_new(sizeof(call_site_t));
+    }
+    call_site_t site = {.offset = offset, .line = line, .column = column, .target = target};
+    ct_list_push(c->call_sites, &site);
+}
+
+// the call sites of the closures go into the table of callers. Modules are assembled at the same time, the names get
+// their place in the string table here, in the order of the closures
+static inline void callers_collect(slice_t *closures) {
+    SLICE_FOR(closures) {
+        closure_t *c = SLICE_VALUE(closures);
+        for (int i = 0; c->call_sites && i < c->call_sites->length; ++i) {
+            call_site_t *site = ct_list_value(c->call_sites, i);
+            caller_t caller = {
+                    .data = c,
+                    .offset = site->offset,
+                    .line = site->line,
+                    .column = caller_column_encode(site->column),
+            };
+            if (site->target) {
+                caller.target_name_offset = strtable_put(site->target);
+            }
+            ct_list_push(ct_caller_list, &caller);
+        }
+    }
 }
 
 #endif //NAX_CUSTOM_LINKS_H

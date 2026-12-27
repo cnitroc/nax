@@ -265,11 +265,12 @@ fn server():void! {
 
 fn main() {
     go server()
-    co.sleep(1000)
+    co.sleep(100)
 
     var f = fs.open('./test.txt', syscall.O_RDONLY, 0)
     var content =  f.content()
 
+    var done = chan<bool>.new()
     for int i = 0; i < 100; i += 1 {
         go fn():void! {
             var parts = client.multipart_t_new()
@@ -282,10 +283,13 @@ fn main() {
             var m = json.deserialize<msg_t>(body)
             println(m.status, m.message)
             assert(m.status == 'success' && m.message == 'upload successful')
+            done.send(true)
         }()
     }
 
-    co.sleep(1000)
+    for int i = 0; i < 100; i += 1 {
+        done.recv()
+    }
 }
 
 --- test.txt

@@ -18,21 +18,27 @@
  */
 typedef struct {
     int count; // 实际占用的元素数量
-    int capacity; // 申请的内存容量
+    int capacity; // 申请的内存容量, 0 until the first push: many slices stay empty
     void **take; // code take[count] = code *take = void* *take
 } slice_t;
 
-/**
- * 初始给 8 个大小
- * @return
- */
 slice_t *slice_new();
 
 slice_t *slice_capacity_new(int capacity);
 
 void slice_insert(slice_t *s, int index, void *value);
 
-int slice_push(slice_t *s, void *value);
+// room for one more, the first time for 8
+void slice_grow(slice_t *s);
+
+static inline int slice_push(slice_t *s, void *value) {
+    if (__builtin_expect(s->capacity <= s->count, 0)) {
+        slice_grow(s);
+    }
+
+    s->take[s->count++] = value;
+    return s->count - 1; // index
+}
 
 void slice_free(slice_t *s);
 

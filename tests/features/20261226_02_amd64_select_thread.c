@@ -60,6 +60,7 @@ static void test_basic() {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     TEST_BASIC
     if (BUILD_ARCH == ARCH_RISCV64) {
         return 0;

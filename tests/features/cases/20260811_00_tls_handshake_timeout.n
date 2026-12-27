@@ -1,6 +1,7 @@
 import co
 import net.tcp
 import net.tls
+import time
 
 fn blackhole_server():void! {
     var server = tcp.listen('127.0.0.1:18999')
@@ -16,7 +17,14 @@ fn main() {
     go blackhole_server()
     co.sleep(100)
 
+    var start = time.now().ms_timestamp()
     var conn = tls.connect_timeout('127.0.0.1:18999', 100) catch e {
+        var elapsed = time.now().ms_timestamp() - start
+        if elapsed >= 1000 {
+            println('handshake timeout took', elapsed, 'ms')
+            return
+        }
+
         println('handshake timeout')
         return
     }

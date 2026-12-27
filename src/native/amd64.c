@@ -1732,8 +1732,7 @@ static slice_t *amd64_native_memcpy(closure_t *c, lir_op_t *op) {
         return operations;
     }
 
-    static int64_t memcpy_count = 0;
-    char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%lld", (long long) memcpy_count++));
+    char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%d", c->memcpy_count++));
     amd64_asm_operand_t *count = AMD64_REG(reg_select(((reg_t *) ((lir_operand_t *) inputs->take[2])->value)->index, TYPE_UINT64));
     amd64_asm_operand_t *src_operand = AMD64_REG(src);
     amd64_asm_operand_t *dst_operand = AMD64_REG(dst);

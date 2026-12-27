@@ -45,7 +45,6 @@ static linked_t *arm64_lower_imm(closure_t *c, lir_op_t *op, linked_t *symbol_op
 
     slice_t *imm_operands = extract_op_operands(op, FLAG(LIR_OPERAND_IMM), 0, false);
     assert(imm_operands);
-    assert(imm_operands->take);
 
     for (int i = 0; i < imm_operands->count; ++i) {
         lir_operand_t *imm_operand = imm_operands->take[i];
@@ -658,12 +657,7 @@ static bool scalar_dominates(scalar_access_t *store, scalar_access_t *read) {
     if (store->block == read->block) {
         return store->at < read->at;
     }
-    for (int i = 0; i < read->block->domers->count; ++i) {
-        if (read->block->domers->take[i] == store->block) {
-            return true;
-        }
-    }
-    return false;
+    return lir_block_dominates(store->block, read->block);
 }
 
 static bool scalar_temp_ok(scalar_temp_t *t) {

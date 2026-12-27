@@ -84,6 +84,19 @@
 #include "errno.h"
 #include "log.h"
 
+#ifndef RUNTIME
+// the compiler: every allocation comes from the arena, see arena.h
+#include "arena.h"
+#define malloc(size) arena_alloc(size)
+#define calloc(count, size) arena_calloc(count, size)
+#define realloc(ptr, size) arena_realloc(ptr, size)
+#define free(ptr) ((void) (ptr))
+#undef strdup
+#define strdup(str) arena_strdup(str)
+#undef strndup
+#define strndup(str, max) arena_strndup(str, max)
+#endif
+
 #ifdef __WINDOWS
 // MinGW declares the non-standard three-argument CRT itoa. Keep Nax's
 // allocation-returning helper source-compatible under a distinct C symbol.
@@ -195,6 +208,11 @@ static inline void *reallocator(void *ptr, uint64_t size) {
 static inline void *mallocz(uint64_t size) {
     assert(size > 0);
 
+#ifndef RUNTIME
+    void *ptr = arena_alloc(size); // zeroed
+    assertf(ptr != NULL, "memory full");
+    return ptr;
+#else
     void *ptr;
     ptr = reallocator(NULL, size);
     assertf(ptr != NULL, "memory full");
@@ -202,6 +220,7 @@ static inline void *mallocz(uint64_t size) {
         memset(ptr, 0, size);
     }
     return ptr;
+#endif
 }
 
 #define CONTAINER_OF(ptr, type, member) \
@@ -278,16 +297,43 @@ static inline addr_t fetch_addr_value(addr_t addr) {
     return *p;
 }
 
+#define HASH_INIT 2166136261u
+
 static inline uint32_t hash_data(uint8_t *data, uint64_t size) {
     assert(size > 0);
     assert(data);
 
-    uint32_t hash = 2166136261u;
+    uint32_t hash = HASH_INIT;
     for (int i = 0; i < size; ++i) {
         hash ^= data[i];
         hash *= 16777619;
     }
     return hash;
+}
+
+// hash_data of a text in pieces: starting from HASH_INIT, the hash of the text so far with str appended
+static inline uint32_t hash_append(uint32_t hash, const char *str) {
+    for (; *str; ++str) {
+        hash ^= (uint8_t) *str;
+        hash *= 16777619;
+    }
+    return hash;
+}
+
+// the same with the decimal digits of n appended
+static inline uint32_t hash_append_int(uint32_t hash, int64_t n) {
+    char digits[24];
+    int i = sizeof(digits) - 1;
+    digits[i] = '\0';
+    uint64_t rest = n < 0 ? 0 - (uint64_t) n : (uint64_t) n;
+    do {
+        digits[--i] = (char) ('0' + rest % 10);
+        rest /= 10;
+    } while (rest > 0);
+    if (n < 0) {
+        digits[--i] = '-';
+    }
+    return hash_append(hash, digits + i);
 }
 
 static inline uint32_t hash_string(char *str) {
@@ -426,7 +472,8 @@ static inline char *str_connect(char *a, char *b) {
     size_t dst_len = strlen(a);
     size_t src_len = strlen(b);
     char *buf = mallocz(dst_len + src_len + 1);
-    sprintf(buf, "%s%s", a, b);
+    memcpy(buf, a, dst_len);
+    memcpy(buf + dst_len, b, src_len);
     return buf;
 }
 

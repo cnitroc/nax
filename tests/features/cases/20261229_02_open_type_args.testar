@@ -1,0 +1,100 @@
+=== test_infer_arg
+--- main.n
+fn empty<T>():[T] {
+    return []
+}
+
+type pair_t<T> = struct{
+    T a
+    [T] b = empty<T>()
+}
+
+// T comes from the type of the arg, a pair_t<T> without a T has no default value
+fn len<T>(pair_t<T> p):int {
+    return p.b.len()
+}
+
+fn main() {
+    println(len(pair_t<int>{a: 1}), len(pair_t<string>{a: 'x', b: ['y', 'z']}))
+}
+
+--- output.txt
+0 2
+
+=== test_constraint
+--- main.n
+fn id<T>(T v):T {
+    return v
+}
+
+fn empty<T>():[T] {
+    return []
+}
+
+type plain_t = struct{
+    int x = id<int>(7)
+}
+
+type foo_t<U> = struct{
+    [U] x = empty<U>()
+    U y
+}
+
+type getter<A> = interface{
+    fn get(A a):int
+}
+
+type bar_t: getter<plain_t> = struct{
+    int z
+}
+
+fn bar_t.get(self, plain_t a):int {
+    return a.x + self.z
+}
+
+type car_t: getter<foo_t<int>> = struct{
+    int z
+}
+
+fn car_t.get(self, foo_t<int> a):int {
+    return a.x.len() + a.y
+}
+
+#where T:getter<plain_t>
+fn use_plain<T>(T v):int {
+    return v.get(plain_t{})
+}
+
+#where T:getter<foo_t<int>>
+fn use_foo<T>(T v):int {
+    return v.get(foo_t<int>{y: 2})
+}
+
+fn main() {
+    println(use_plain<bar_t>(bar_t{z: 1}), use_foo<car_t>(car_t{z: 1}))
+}
+
+--- output.txt
+8 2
+
+=== test_receiver
+--- main.n
+fn id<T>(T v):T {
+    return v
+}
+
+type foo_t = struct{
+    int x = id<int>(7)
+}
+
+fn foo_t.get(self):int {
+    return self.x
+}
+
+fn main() {
+    var f = foo_t{}
+    println(f.get())
+}
+
+--- output.txt
+7

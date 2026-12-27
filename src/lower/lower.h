@@ -15,12 +15,11 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
         key = dsprintf("f%d:%" PRIu64, imm->kind, imm->uint_value);
     }
 
-    asm_global_symbol_t *global_symbol = table_get(c->module->global_symbol_table, key);
+    asm_global_symbol_t *global_symbol = table_get(c->const_table, key);
     if (!global_symbol) {
-        char *unique_name = label_ident_with_prefix(c->module, "g");
-        global_symbol = NEW(asm_global_symbol_t);
-        assert(global_symbol);
-        global_symbol->name = unique_name;
+        arena_keep_begin(); // the assembler reads the symbol
+        global_symbol = closure_symbol_new(c, strdup(key), false);
+        global_symbol->const_strlen = imm->strlen;
 
         if (imm->kind == TYPE_RAW_STRING) {
             assert(imm->string_value);
@@ -30,18 +29,16 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
         } else if (imm->kind == TYPE_FLOAT64) {
             global_symbol->size = type_kind_sizeof(imm->kind);
             global_symbol->alignment = type_kind_sizeof(imm->kind);
-            global_symbol->value = (uint8_t *) &imm->f64_value;
+            global_symbol->value = memcpy(mallocz(sizeof(double)), &imm->f64_value, sizeof(double));
         } else if (imm->kind == TYPE_FLOAT32) {
             global_symbol->size = type_kind_sizeof(imm->kind);
             global_symbol->alignment = type_kind_sizeof(imm->kind);
-            global_symbol->value = (uint8_t *) &imm->f32_value;
+            global_symbol->value = memcpy(mallocz(sizeof(float)), &imm->f32_value, sizeof(float));
         } else {
             assertf(false, "not support type %s", type_kind_str[imm->kind]);
         }
 
-        symbol_table_set_raw_string(c->module, global_symbol->name, type_kind_new(TYPE_RAW_STRING), imm->strlen);
-        slice_push(c->asm_symbols, global_symbol);
-        table_set(c->module->global_symbol_table, key, global_symbol);
+        arena_keep_end();
     }
 
     lir_symbol_var_t *symbol_var = NEW(lir_symbol_var_t);

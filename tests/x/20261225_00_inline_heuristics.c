@@ -40,6 +40,7 @@ static int branch_count(char *name) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
 
     // the scores of the call sites (src/inline.c, heur_score) against the x mode threshold of 60.

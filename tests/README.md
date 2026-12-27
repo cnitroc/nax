@@ -48,7 +48,7 @@ make -j8
 
 ```bash
 cd build
-ctest
+ctest -j8
 ```
 
 ### Run a Specific Test

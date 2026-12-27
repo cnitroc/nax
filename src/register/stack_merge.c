@@ -33,16 +33,16 @@ typedef struct {
 typedef struct {
     closure_t *c;
     merge_item_t *items;
-    table_t *table; // var ident -> slice_t of merge_item_t*, the aggregates the var may point into
-    slice_t *vars; // lir_var_t*, one per ident in table
+    var_map_t *map; // slice_t of merge_item_t*, the aggregates the var may point into
+    slice_t *vars; // lir_var_t*, one per var in map
     bool changed;
 } alias_t;
 
 static void alias_add(alias_t *alias, lir_var_t *var, merge_item_t *item) {
-    slice_t *items = table_get(alias->table, var->ident);
+    slice_t *items = var_map_get(alias->map, var);
     if (!items) {
         items = slice_new();
-        table_set(alias->table, var->ident, items);
+        var_map_set(alias->map, var, items);
         slice_push(alias->vars, var);
     }
 
@@ -101,6 +101,7 @@ static void value_vars(lir_operand_t *operand, slice_t *out, bool address) {
 // one round over the function: the outputs of an op that reads an alias become aliases too
 static void alias_round(alias_t *alias) {
     closure_t *c = alias->c;
+    slice_t *inputs = slice_new();
     for (int b = 0; b < c->blocks->count; ++b) {
         basic_block_t *block = c->blocks->take[b];
         for (linked_node *node = linked_first(block->operations); node->value != NULL; node = node->succ) {
@@ -119,12 +120,12 @@ static void alias_round(alias_t *alias) {
                 continue;
             }
 
-            slice_t *inputs = slice_new();
+            inputs->count = 0;
             value_vars(op->first, inputs, op->code == LIR_OPCODE_LEA);
             value_vars(op->second, inputs, false);
             value_vars(op->addend, inputs, false);
             for (int i = 0; i < inputs->count; ++i) {
-                slice_t *items = table_get(alias->table, ((lir_var_t *) inputs->take[i])->ident);
+                slice_t *items = var_map_get(alias->map, inputs->take[i]);
                 for (int j = 0; items && j < items->count; ++j) {
                     merge_item_t *item = items->take[j];
                     if (output->assert_type == LIR_OPERAND_VAR) {
@@ -142,11 +143,12 @@ static void alias_round(alias_t *alias) {
 
 // only lir_stack_alloc makes frame slots before allocate_walk, and an aggregate is only reached through its LEAs
 static void scan_slots(closure_t *c, merge_item_t *items) {
+    slice_t *operands = slice_new();
     for (int b = 0; b < c->blocks->count; ++b) {
         basic_block_t *block = c->blocks->take[b];
         for (linked_node *node = linked_first(block->operations); node->value != NULL; node = node->succ) {
             lir_op_t *op = node->value;
-            slice_t *operands = extract_all_operands(op, FLAG(LIR_OPERAND_STACK));
+            lir_op_operands(op, FLAG(LIR_OPERAND_STACK), operands);
             for (int i = 0; i < operands->count; ++i) {
                 lir_operand_t *operand = operands->take[i];
                 lir_stack_t *stack = operand->value;
@@ -238,7 +240,7 @@ void stack_merge(closure_t *c) {
 
     scan_slots(c, items);
 
-    alias_t alias = {.c = c, .items = items, .table = table_new(), .vars = slice_new()};
+    alias_t alias = {.c = c, .items = items, .map = var_map_new(c), .vars = slice_new()};
     do {
         alias.changed = false;
         alias_round(&alias);
@@ -248,8 +250,8 @@ void stack_merge(closure_t *c) {
     // which can be no other aggregate's LEA
     for (int i = 0; i < alias.vars->count; ++i) {
         lir_var_t *var = alias.vars->take[i];
-        slice_t *var_items = table_get(alias.table, var->ident);
-        interval_t *interval = table_get(c->interval_table, var->ident);
+        slice_t *var_items = var_map_get(alias.map, var);
+        interval_t *interval = interval_of(c, var);
         for (int j = 0; j < var_items->count; ++j) {
             merge_item_t *item = var_items->take[j];
             if (interval->first_range->from < item->from) {

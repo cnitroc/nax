@@ -17,6 +17,7 @@
  */
 static table_t *package_unit_table = NULL;
 static table_t *module_display_table = NULL;
+static table_t *source_table = NULL; // path -> char*, the files the scan of a package has read
 
 typedef enum {
     SOURCE_VARIANT_PLAIN = 0,
@@ -159,6 +160,10 @@ static char *module_source_read_mod(char *source_path) {
     if (!source) {
         return NULL;
     }
+    if (!source_table) {
+        source_table = table_new();
+    }
+    table_set(source_table, source_path, source);
 
     char *p = source;
     char *result = NULL;
@@ -253,7 +258,6 @@ static char *module_source_read_mod(char *source_path) {
     memcpy(result, ident_start, length);
 
 done:
-    free(source);
     return result;
 }
 
@@ -656,6 +660,12 @@ static void package_unit_build(package_unit_t *pu) {
 void package_unit_reset() {
     package_unit_table = NULL;
     module_display_table = NULL;
+    source_table = NULL;
+}
+
+char *module_source_read(char *source_path) {
+    char *source = source_table ? table_get(source_table, source_path) : NULL;
+    return source ? source : file_read(source_path);
 }
 
 package_unit_t *package_unit_load(char *package_dir, toml_table_t *package_conf) {
