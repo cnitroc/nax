@@ -867,29 +867,70 @@ static inline rtype_t reflect_type(type_t t) {
     return rtype;
 }
 
+// an empty registry of types
+static inline void ct_rtype_init() {
+    ct_rtype_list = ct_list_new(sizeof(rtype_t));
+    ct_rtype_slots_cap = 1024;
+    ct_rtype_slots = mallocz(ct_rtype_slots_cap * sizeof(uint32_t));
+}
+
+// the index of the registered type with this hash in ct_rtype_list, -1 when there is none
+static inline int64_t ct_rtype_find(int64_t hash) {
+    uint32_t mask = ct_rtype_slots_cap - 1;
+    for (uint32_t i = (uint32_t) hash & mask; ct_rtype_slots[i]; i = (i + 1) & mask) {
+        int64_t index = (int64_t) ct_rtype_slots[i] - 1;
+        if (((rtype_t *) ct_list_value(ct_rtype_list, index))->hash == hash) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+static inline void ct_rtype_slot_put(int64_t index) {
+    uint32_t mask = ct_rtype_slots_cap - 1;
+    uint32_t i = (uint32_t) ((rtype_t *) ct_list_value(ct_rtype_list, index))->hash & mask;
+    while (ct_rtype_slots[i]) {
+        i = (i + 1) & mask;
+    }
+    ct_rtype_slots[i] = (uint32_t) index + 1;
+}
+
+// the last type of ct_rtype_list gets its slot
+static inline void ct_rtype_index_last() {
+    int64_t length = (int64_t) ct_rtype_list->length;
+    if (length * 2 <= ct_rtype_slots_cap) {
+        ct_rtype_slot_put(length - 1);
+        return;
+    }
+    ct_rtype_slots_cap *= 2;
+    ct_rtype_slots = mallocz(ct_rtype_slots_cap * sizeof(uint32_t));
+    for (int64_t index = 0; index < length; ++index) {
+        ct_rtype_slot_put(index);
+    }
+}
+
 static inline void ct_register_rtype(type_t t) {
     if (t.kind == TYPE_IDENT) { // 未递归完成，无法完成注册。
         return;
     }
 
     int64_t hash = type_hash(t);
-    sc_map_get_64(&ct_rtype_table, hash);
     //    log_debug("module %s, add rtype %ld -> %s, exists %d", m->ident, hash, type_format(t), exists);
-    if (!sc_map_found(&ct_rtype_table)) {
+    if (ct_rtype_find(hash) < 0) {
+        assertf(!ct_rtype_frozen, "type %s is not registered before the backend", type_format(t));
         rtype_t rtype = reflect_type(t);
         assert(rtype.gc_heap_size >= 0);
         assert(rtype.hash == hash);
         rtype_push(rtype);
-        // the index, a pointer into ct_rtype_list would dangle once the list grows
-        sc_map_put_64(&ct_rtype_table, hash, ct_rtype_list->length - 1);
+        ct_rtype_index_last();
     }
 }
 
 // the index of a registered rtype in rt_rtype_data, which is ct_rtype_list in registration order
 static inline int64_t ct_rtype_index(int64_t hash) {
-    uint64_t index = sc_map_get_64(&ct_rtype_table, hash);
-    assertf(sc_map_found(&ct_rtype_table), "rtype %ld is not registered", hash);
-    return (int64_t) index;
+    int64_t index = ct_rtype_find(hash);
+    assertf(index >= 0, "rtype %ld is not registered", hash);
+    return index;
 }
 
 // whether a value of the type holds a pointer the gc traces

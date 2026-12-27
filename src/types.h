@@ -85,6 +85,11 @@ typedef struct {
     uint32_t alignment; // 符号的自然对齐，单位 byte；0 等同于 1
     uint8_t *value; // 符号值
     slice_t *relocs; // asm_global_reloc_t, the addresses in value, NULL when it has none
+
+    // a constant of an op: the module keeps one symbol for each content, see lower_imm_symbols_merge
+    char *const_key; // names the content, NULL for any other symbol
+    int const_names; // the names the closure had made when it needed the constant
+    int const_strlen;
 } asm_global_symbol_t;
 
 typedef struct {
@@ -213,6 +218,7 @@ struct module_t {
     linked_t *token_list; // scanner 结果
 
     int var_unique_count; // 同一个 module 下到所有变量都会通过该 ident 附加唯一标识
+    int64_t *unnamed_unique_count; // the same for a module without an ident: all of them count together
 
     // parser
     parser_cursor_t p_cursor;
@@ -638,6 +644,14 @@ typedef struct {
  * 2. closure_t 可以能定义在文件中的全局函数，也可能是定义在结构体中的局部函数，在类型推导阶段是有能力识别到函数的左值
  * 是一个变量，还是结构体的元素
  */
+// a call the runtime can name in a trace, see callers_collect
+typedef struct {
+    uint64_t offset; // from the start of the fn to the end of the call
+    int line;
+    int column;
+    char *target;
+} call_site_t;
+
 typedef struct closure_t {
     // lir_var*, 寄存器分配将基于该 var 列表进行 interval 的创建
     // 这里的 def 不是变量定义，而是 ssa 中的定值
@@ -705,10 +719,19 @@ typedef struct closure_t {
 
     // refer module
     uint64_t text_count; // asm_operations 编译完成后占用的 count
+    list_t *call_sites; // call_site_t, in the order of the code
     slice_t *asm_operations; // 和架构相关, 首个 opcode 一定是 label
     slice_t *asm_build_temps; // 架构相关编译临时
     slice_t *asm_symbols; // asm_global_symbol_t
     table_t *local_imm_table;
+    table_t *const_table; // asm_global_symbol_t.const_key -> the symbol, of the constants of the closure
+    int const_count;
+
+    // the backend numbers the names it makes per closure, the closures are compiled at the same time
+    int id; // of the closure in the build
+    int label_count;
+    int child_count; // the parts intervals were split into
+    int memcpy_count; // the loops native made for copies
 
     linked_t *temp_ops; // MIR pass 中需要插入到 first_block 开头的指令
     module_t *module;

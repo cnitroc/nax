@@ -6,6 +6,9 @@
 
 #define ERROR_STR_SIZE 1024
 
+// where an error of this thread ends when the thread works on one of many closures, NULL: it ends the build
+extern _Thread_local jmp_buf *error_catch;
+
 extern jmp_buf test_compiler_jmp_buf;
 extern int test_has_compiler_error;
 extern char test_error_msg[2048];

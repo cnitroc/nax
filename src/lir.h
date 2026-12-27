@@ -988,9 +988,11 @@ static inline lir_op_t *lir_op_label_with_prefix(module_t *m, char *ident) {
     return lir_op_label(unique_ident, true);
 }
 
-static inline lir_op_t *lir_op_local_label(module_t *m, char *ident) {
-    char *unique_ident = label_ident_with_unique(ident);
-    return lir_op_label(unique_ident, true);
+// a label the backend makes: .L<closure>_<n>, the closures of a module share its object file
+static inline lir_op_t *lir_op_local_label(closure_t *c) {
+    char ident[32];
+    snprintf(ident, sizeof(ident), TEMP_LABEL "%d", c->id);
+    return lir_op_label(ident_with_count(NULL, ident, c->label_count++), true);
 }
 
 static inline lir_op_t *lir_op_bal(lir_operand_t *label) {

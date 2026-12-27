@@ -258,6 +258,7 @@ module_t *module_build_sources(ast_import_t *import, slice_t *source_paths, modu
     assert(source_paths && source_paths->count > 0);
 
     module_t *m = NEW(module_t);
+    m->unnamed_unique_count = &global_var_unique_count;
 
     if (import) {
         m->package_dir = import->package_dir;

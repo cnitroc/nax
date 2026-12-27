@@ -98,7 +98,7 @@ include_directories(./include)
 include_directories(.)
 
 add_executable(nax main.c ${SRC} ${CMD} ${UTILS})
-target_link_libraries(nax m) # 链接数学计算库
+target_link_libraries(nax m pthread) # 链接数学计算库
 
 # custom golang build package npkg (optional)
 set(PACKAGE_TARGET_NAME npkg)

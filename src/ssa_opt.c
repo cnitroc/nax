@@ -525,7 +525,7 @@ static int known_on_edge(lir_var_t *v, basic_block_t *from, basic_block_t *to, i
  * it, so an edge into a block with other preds must leave a block with no other succ: here, the new one.
  */
 static void split_edge(closure_t *c, basic_block_t *from, basic_block_t *to) {
-    lir_op_t *label_op = lir_op_local_label(c->module, TEMP_LABEL);
+    lir_op_t *label_op = lir_op_local_label(c);
     char *ident = ((lir_symbol_label_t *) label_op->output->value)->ident;
     basic_block_t *mid = lir_new_block(ident, c->blocks->count);
     slice_push(c->blocks, mid);

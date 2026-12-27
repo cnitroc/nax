@@ -61,7 +61,9 @@ uint64_t ct_rtype_count = 0; // 从 list 中提取而来
 uint8_t *ct_rtype_data = NULL;
 uint64_t ct_rtype_size = 0; // rtype + gc_bits + element_kinds 的总数据量大小, sh_size 预申请需要该值，已经在 reflect_type 时计算完毕
 list_t *ct_rtype_list = NULL;
-struct sc_map_64 ct_rtype_table; // hash -> index in ct_rtype_list, 避免 rtype_vec 重复写入
+uint32_t *ct_rtype_slots = NULL;
+uint32_t ct_rtype_slots_cap = 0;
+bool ct_rtype_frozen = false;
 
 // - errset
 slice_t *ct_errset_names = NULL;

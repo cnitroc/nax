@@ -28,21 +28,23 @@
 #include "src/lower/abi.h"
 #include "src/lower/amd64.h"
 #include "src/lower/arm64.h"
+#include "src/lower/lower.h"
 #include "src/lower/riscv64.h"
+#include "src/macro/expand.h"
 #include "src/module_index.h"
 #include "src/native/amd64.h"
 #include "src/native/arm64.h"
 #include "src/native/riscv64.h"
+#include "src/parallel.h"
 #include "src/peephole/amd64.h"
 #include "src/peephole/arm64.h"
 #include "src/register/linearscan.h"
 #include "src/schedule.h"
-#include "src/macro/expand.h"
 #include "src/semantic/analyzer.h"
 #include "src/semantic/generics.h"
 #include "src/semantic/global_eval.h"
-#include "src/semantic/interface.h"
 #include "src/semantic/infer.h"
+#include "src/semantic/interface.h"
 #include "src/ssa.h"
 #include "src/ssa_opt.h"
 #include "utils/helper.h"
@@ -522,9 +524,7 @@ static void assembler_custom_links() {
  * 汇编器目前只支持 linux elf amd64 和 darwin macho amd64
  * @param m
  */
-static void elf_assembler_module(module_t *m) {
-    char *object_file_name = analyzer_force_unique_ident(m);
-    str_replace_char(object_file_name, '/', '.');
+static void elf_assembler_module(module_t *m, char *object_file_name) {
 
     char *output = path_join(TEMP_DIR, object_file_name);
 
@@ -586,9 +586,7 @@ static void elf_assembler_module(module_t *m) {
     m->object_file = output;
 }
 
-static void mach_assembler_module(module_t *m) {
-    char *object_file_name = analyzer_force_unique_ident(m);
-    str_replace_char(object_file_name, '/', '.');
+static void mach_assembler_module(module_t *m, char *object_file_name) {
 
     char *output = path_join(TEMP_DIR, object_file_name);
 
@@ -641,11 +639,9 @@ static void mach_assembler_module(module_t *m) {
     m->object_file = output;
 }
 
-static void coff_assembler_module_windows(module_t *m) {
+static void coff_assembler_module_windows(module_t *m, char *object_file_name) {
     assertf(BUILD_OS == OS_WINDOWS && BUILD_ARCH == ARCH_AMD64,
             "COFF assembler is only available for windows_amd64");
-    char *object_file_name = analyzer_force_unique_ident(m);
-    str_replace_char(object_file_name, '/', '.');
     char *object_with_suffix = str_connect(object_file_name, ".obj");
     char *output = path_join(TEMP_DIR, object_with_suffix);
     char error[1024] = {0};
@@ -660,17 +656,17 @@ static void coff_assembler_module_windows(module_t *m) {
     log_debug(" --> assembler: %s\n", output);
 }
 
-static void assembler_module(module_t *m) {
+static void assembler_module(module_t *m, char *object_file_name) {
     if (BUILD_OS == OS_LINUX) {
-        return elf_assembler_module(m);
+        return elf_assembler_module(m, object_file_name);
     }
 
     if (BUILD_OS == OS_DARWIN) {
-        return mach_assembler_module(m);
+        return mach_assembler_module(m, object_file_name);
     }
 
     if (BUILD_OS == OS_WINDOWS) {
-        return coff_assembler_module_windows(m);
+        return coff_assembler_module_windows(m, object_file_name);
     }
 
     assertf(false, "unsupported object format for target %s_%s",
@@ -1326,9 +1322,7 @@ static void build_init(char *build_entry) {
     assertf(file_exists(SOURCE_PATH), "full entry file=%s not found", SOURCE_PATH);
     assertf(!dir_exists(SOURCE_PATH), "build output='%s' cannot be a directory", BUILD_OUTPUT);
 
-    // type ct_rtype_table
-    sc_map_init_64(&ct_rtype_table, 0, 0);
-    ct_rtype_list = ct_list_new(sizeof(rtype_t));
+    ct_rtype_init();
     ct_rtype_data = NULL;
     ct_rtype_count = 0;
     ct_rtype_size = 0;
@@ -1356,7 +1350,21 @@ static void config_print() {
     log_debug("SOURCE_PATH: %s", SOURCE_PATH);
 }
 
+typedef struct {
+    module_t **modules;
+    char **object_file_names;
+} assembler_t;
+
+static void assembler_run(void *ctx, int i) {
+    assembler_t *a = ctx;
+    assembler_module(a->modules[i], a->object_file_names[i]);
+}
+
 static void build_assembler(slice_t *modules) {
+    assembler_t a = {
+            .modules = mallocz(sizeof(module_t *) * modules->count),
+            .object_file_names = mallocz(sizeof(char *) * modules->count),
+    };
     for (int i = 0; i < modules->count; ++i) {
         module_t *m = modules->take[i];
 
@@ -1402,7 +1410,14 @@ static void build_assembler(slice_t *modules) {
         }
         m->closures = closures;
 
-        assembler_module(m);
+        a.modules[i] = m;
+        a.object_file_names[i] = analyzer_force_unique_ident(m);
+        str_replace_char(a.object_file_names[i], '/', '.');
+    }
+
+    parallel_for(modules->count, VERBOSE ? 1 : 0, assembler_run, &a);
+    SLICE_FOR(modules) {
+        callers_collect(((module_t *) SLICE_VALUE(modules))->closures);
     }
 
     // append custom type
@@ -1671,6 +1686,114 @@ static void cleanup_temp_dir() {
     }
 }
 
+// a closure in the backend. The passes write the names they make, the line they are at and their errors into the module
+// of the closure, so each closure has a copy of it
+typedef struct {
+    closure_t *closure;
+    module_t *module;
+    module_t view;
+    int64_t unnamed_unique_count;
+    int first_name; // view.var_unique_count at the start
+} backend_t;
+
+static void backend_passes(closure_t *c) {
+    debug_lir(c, "linear");
+
+    // 构造 cfg
+    cfg(c);
+
+    debug_block_lir(c, "cfg");
+
+    // 构造 ssa
+    ssa(c);
+
+    debug_block_lir(c, "ssa");
+
+    ssa_opt(c);
+    debug_block_lir(c, "ssa_opt");
+    mark_number(c);
+
+    // lir 向 arch 靠拢
+    cross_lower(c);
+    debug_block_lir(c, "lower");
+
+    // #naked asm runs exactly in the order it is written
+    if (!c->fndef->is_naked) {
+        cross_peephole(c);
+        lir_dce(c);
+        debug_block_lir(c, "peephole");
+
+        schedule(c);
+        debug_block_lir(c, "schedule");
+    }
+
+    // 线性扫描寄存器分配
+    reg_alloc(c);
+    debug_block_lir(c, "reg_alloc");
+
+    // 基于 arch 生成汇编
+    cross_native(c);
+
+    debug_asm(c);
+}
+
+static void backend_run(void *ctx, int i) {
+    backend_t *b = &((backend_t *) ctx)[i];
+    closure_t *c = b->closure;
+    b->view = *b->module;
+    b->view.errors = slice_new();
+    b->view.current_closure = c;
+    b->view.unnamed_unique_count = &b->unnamed_unique_count;
+    b->unnamed_unique_count = global_var_unique_count;
+    b->first_name = b->view.var_unique_count;
+    c->module = &b->view;
+
+    // an error ends this closure only, backend reports it
+    jmp_buf caught;
+    error_catch = &caught;
+    if (setjmp(caught) == 0) {
+        backend_passes(c);
+    }
+    error_catch = NULL;
+}
+
+/**
+ * cfg -> ssa -> lower -> reg_alloc -> native of every closure, on all cores. A closure reads what the front end left of
+ * the others (types, symbols) and writes only its own, so the result does not depend on the threads.
+ */
+static void backend(slice_t *modules) {
+    int count = 0;
+    SLICE_FOR(modules) {
+        count += ((module_t *) SLICE_VALUE(modules))->closures->count;
+    }
+    backend_t *list = mallocz(sizeof(backend_t) * (count + 1));
+    int n = 0;
+    SLICE_FOR(modules) {
+        module_t *m = SLICE_VALUE(modules);
+        for (int j = 0; j < m->closures->count; ++j) {
+            closure_t *c = m->closures->take[j];
+            c->id = n;
+            list[n++] = (backend_t) {.closure = c, .module = m};
+        }
+    }
+
+    // the log and the dumps of the passes are read in the order of the closures
+    int threads = VERBOSE ? 1 : 0;
+#if defined(DEBUG_LIR) || defined(DEBUG_ASM) || defined(DEBUG_INTERVAL)
+    threads = 1;
+#endif
+    ct_rtype_frozen = true;
+    parallel_for(n, threads, backend_run, list);
+    ct_rtype_frozen = false;
+
+    for (int i = 0; i < n; ++i) {
+        backend_t *b = &list[i];
+        dump_errors_exit(&b->view); // of the first closure that has one, as if they had been compiled in order
+        b->closure->module = b->module;
+        lower_imm_symbols_merge(b->module, b->closure, b->first_name, b->view.var_unique_count);
+    }
+}
+
 // is_archive: the archive is linked into programs this build does not see, every fn of it stays
 static void build_compiler(slice_t *modules, bool is_archive) {
     // generics pass
@@ -1733,52 +1856,7 @@ static void build_compiler(slice_t *modules, bool is_archive) {
         dce_modules(modules, true);
     }
 
-    // cfg -> ssa -> lower -> reg_alloc -> native
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-
-        for (int j = 0; j < m->closures->count; ++j) {
-            closure_t *c = m->closures->take[j];
-            debug_lir(c, "linear");
-
-            // 构造 cfg
-            cfg(c);
-
-            debug_block_lir(c, "cfg");
-
-            // 构造 ssa
-            ssa(c);
-
-            debug_block_lir(c, "ssa");
-
-            ssa_opt(c);
-            debug_block_lir(c, "ssa_opt");
-            mark_number(c);
-
-            // lir 向 arch 靠拢
-            cross_lower(c);
-            debug_block_lir(c, "lower");
-
-            // #naked asm runs exactly in the order it is written
-            if (!c->fndef->is_naked) {
-                cross_peephole(c);
-                lir_dce(c);
-                debug_block_lir(c, "peephole");
-
-                schedule(c);
-                debug_block_lir(c, "schedule");
-            }
-
-            // 线性扫描寄存器分配
-            reg_alloc(c);
-            debug_block_lir(c, "reg_alloc");
-
-            // 基于 arch 生成汇编
-            cross_native(c);
-
-            debug_asm(c);
-        }
-    }
+    backend(modules);
 }
 
 

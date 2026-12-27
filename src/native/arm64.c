@@ -1713,8 +1713,7 @@ static slice_t *arm64_native_memcpy(closure_t *c, lir_op_t *op) {
         return operations;
     }
 
-    static int64_t memcpy_count = 0;
-    char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%lld", (long long) memcpy_count++));
+    char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%d", c->memcpy_count++));
     arm64_asm_operand_t *count = ARM64_REG(((reg_t *) ((lir_operand_t *) inputs->take[2])->value));
 
     done = size & ~15;

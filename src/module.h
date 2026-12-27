@@ -70,7 +70,7 @@ static inline char *var_display_ident(char *unique) {
 
 static inline char *var_unique_ident(module_t *m, char *ident) {
     if (!m->ident) {
-        return ident_with_count(NULL, ident, global_var_unique_count++);
+        return ident_with_count(NULL, ident, (*m->unnamed_unique_count)++);
     }
     return ident_with_count(m->ident, ident, m->var_unique_count++);
 }

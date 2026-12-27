@@ -400,8 +400,7 @@ static interval_t *interval_new_child(closure_t *c, interval_t *i) {
     }
 
     if (i->var) {
-        // 原先的 var 已经 with 了 module 了，所以此处不需要重复 with
-        lir_var_t *var = lir_var_typed(var_ident_with_index(c->module, i->var->ident), i->var->type);
+        lir_var_t *var = lir_var_typed(ident_with_count(i->var->ident, "c", c->child_count++), i->var->type);
         var->flag = i->var->flag;
         var->imm_value = i->var->imm_value;
         var->remat_ops = i->var->remat_ops; // 继承 remat_ops

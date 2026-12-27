@@ -1,6 +1,9 @@
 #ifndef NAX_SRC_LOWER_LOWER_H_
 #define NAX_SRC_LOWER_LOWER_H_
 
+// room for the number of the final name
+#define CONST_NAME_CAP(_prefix) (strlen(_prefix) + 32)
+
 static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, linked_t *list, linked_t *symbol_operations) {
     lir_imm_t *imm = imm_operand->value;
     assert(imm);
@@ -15,12 +18,16 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
         key = dsprintf("f%d:%" PRIu64, imm->kind, imm->uint_value);
     }
 
-    asm_global_symbol_t *global_symbol = table_get(c->module->global_symbol_table, key);
+    asm_global_symbol_t *global_symbol = table_get(c->const_table, key);
     if (!global_symbol) {
-        char *unique_name = label_ident_with_prefix(c->module, "g");
+        // the name is one of the closure for now, all that refer to the constant share the string
         global_symbol = NEW(asm_global_symbol_t);
-        assert(global_symbol);
-        global_symbol->name = unique_name;
+        global_symbol->name = mallocz(CONST_NAME_CAP(c->module->label_prefix));
+        strcpy(global_symbol->name, ident_with_count(c->module->label_prefix, "g", c->const_count));
+        global_symbol->const_key = key;
+        global_symbol->const_names = c->module->var_unique_count;
+        global_symbol->const_strlen = imm->strlen;
+        c->const_count++;
 
         if (imm->kind == TYPE_RAW_STRING) {
             assert(imm->string_value);
@@ -39,9 +46,8 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
             assertf(false, "not support type %s", type_kind_str[imm->kind]);
         }
 
-        symbol_table_set_raw_string(c->module, global_symbol->name, type_kind_new(TYPE_RAW_STRING), imm->strlen);
         slice_push(c->asm_symbols, global_symbol);
-        table_set(c->module->global_symbol_table, key, global_symbol);
+        table_set(c->const_table, key, global_symbol);
     }
 
     lir_symbol_var_t *symbol_var = NEW(lir_symbol_var_t);
@@ -88,6 +94,37 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
 
     imm_operand->assert_type = temp_operand->assert_type;
     imm_operand->value = temp_operand->value;
+}
+
+/**
+ * After the backend, in the order of the closures: the constants of c become symbols of the module m. One the module
+ * has from an earlier closure gives its name to the ops of c, a new one gets a name of the module. first and last are
+ * the names of m when the backend started c and when it was done, m->var_unique_count goes on as if the closures had
+ * been compiled one after the other.
+ */
+static inline void lower_imm_symbols_merge(module_t *m, closure_t *c, int first, int last) {
+    int made = 0;
+    slice_t *symbols = slice_new();
+    SLICE_FOR(c->asm_symbols) {
+        asm_global_symbol_t *symbol = SLICE_VALUE(c->asm_symbols);
+        if (!symbol->const_key) {
+            slice_push(symbols, symbol);
+            continue;
+        }
+
+        asm_global_symbol_t *known = table_get(m->global_symbol_table, symbol->const_key);
+        if (known) {
+            strcpy(symbol->name, known->name);
+            continue;
+        }
+        int number = m->var_unique_count + (symbol->const_names - first) + made++;
+        strcpy(symbol->name, ident_with_count(m->label_prefix, "g", number));
+        symbol_table_set_raw_string(m, symbol->name, type_kind_new(TYPE_RAW_STRING), symbol->const_strlen);
+        table_set(m->global_symbol_table, symbol->const_key, symbol);
+        slice_push(symbols, symbol);
+    }
+    c->asm_symbols = symbols;
+    m->var_unique_count += last - first + made;
 }
 
 #endif //NAX_SRC_LOWER_LOWER_H_
