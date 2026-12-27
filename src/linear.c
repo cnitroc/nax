@@ -4119,6 +4119,140 @@ static lir_operand_t *linear_as_expr(module_t *m, ast_expr_t expr, lir_operand_t
     exit(1);
 }
 
+// Values of an integer subject that lead to one case, as the kind of the subject holds them.
+typedef struct {
+    int64_t lo;
+    int64_t hi;
+    int order; // among the conditions of the match
+    lir_operand_t *handle; // the label of the case
+} linear_match_range_t;
+
+// Up to this many ranges are tested one after the other
+#define MATCH_SEARCH_LEAF 4
+
+// The value of a condition that is an integer literal, which enum members and constants are by now
+static bool linear_match_const(ast_expr_t *cond, type_kind kind, int64_t *value) {
+    bool neg = false;
+    if (cond->assert_type == AST_EXPR_UNARY) {
+        ast_unary_expr_t *unary_expr = cond->value;
+        if (unary_expr->op != AST_OP_NEG) {
+            return false;
+        }
+        neg = true;
+        cond = &unary_expr->operand;
+    }
+    if (cond->assert_type != AST_EXPR_LITERAL) {
+        return false;
+    }
+    ast_literal_t *literal = cond->value;
+    if (!is_integer(literal->kind)) {
+        return false;
+    }
+    char *end;
+    uint64_t v = is_unsigned(literal->kind) ? strtoull(literal->value, &end, 0) : (uint64_t) strtoll(literal->value, &end, 0);
+    if (*end != '\0') {
+        return false;
+    }
+    return lir_fold_normalize(kind, (int64_t) (neg ? 0 - v : v), value);
+}
+
+static int linear_match_range_cmp(const void *a, const void *b, bool is_uint) {
+    const linear_match_range_t *x = a, *y = b;
+    if (x->lo != y->lo) {
+        return (is_uint ? (uint64_t) x->lo < (uint64_t) y->lo : x->lo < y->lo) ? -1 : 1;
+    }
+    return x->order - y->order;
+}
+
+static int linear_match_range_cmp_int(const void *a, const void *b) {
+    return linear_match_range_cmp(a, b, false);
+}
+
+static int linear_match_range_cmp_uint(const void *a, const void *b) {
+    return linear_match_range_cmp(a, b, true);
+}
+
+/**
+ * The values the cases of a match over an integer of kind list, in ascending order, with those next to each other that
+ * lead to the same case as one range. Returns how many there are, 0 when a condition is not a constant.
+ */
+static int linear_match_ranges(ast_match_t *match_expr, type_kind kind, slice_t *handles, linear_match_range_t **ranges) {
+    int count = 0;
+    // the last case is where all other values go
+    int tested = match_expr->cases->count - 1;
+    for (int i = 0; i < tested; ++i) {
+        count += ((ast_match_case_t *) match_expr->cases->take[i])->cond_list->length;
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    linear_match_range_t *list = mallocz(count * sizeof(linear_match_range_t));
+    int n = 0;
+    for (int i = 0; i < tested; ++i) {
+        ast_match_case_t *match_case = match_expr->cases->take[i];
+        for (int j = 0; j < match_case->cond_list->length; ++j) {
+            if (!linear_match_const(ct_list_value(match_case->cond_list, j), kind, &list[n].lo)) {
+                free(list);
+                return 0;
+            }
+            list[n].hi = list[n].lo;
+            list[n].order = n;
+            list[n].handle = handles->take[i];
+            ++n;
+        }
+    }
+
+    qsort(list, n, sizeof(linear_match_range_t), is_unsigned(kind) ? linear_match_range_cmp_uint : linear_match_range_cmp_int);
+    int kept = 1;
+    for (int i = 1; i < n; ++i) {
+        linear_match_range_t *last = &list[kept - 1];
+        if (list[i].lo == last->hi) {
+            continue; // the case that comes first has the value
+        }
+        if (list[i].handle == last->handle && (uint64_t) list[i].lo == (uint64_t) last->hi + 1) {
+            last->hi = list[i].hi;
+            continue;
+        }
+        list[kept++] = list[i];
+    }
+    *ranges = list;
+    return kept;
+}
+
+/**
+ * Jumps to the case subject belongs to, and to miss when it belongs to none: a binary search, as Go does it, with a few
+ * tests one after the other at its ends.
+ */
+static void linear_match_search(module_t *m, lir_operand_t *subject, type_kind kind, linear_match_range_t *ranges, int count,
+                                lir_operand_t *miss) {
+    bool is_uint = is_unsigned(kind);
+    lir_opcode_t lt = is_uint ? LIR_OPCODE_BULT : LIR_OPCODE_BLT;
+    lir_opcode_t le = is_uint ? LIR_OPCODE_BULE : LIR_OPCODE_BLE;
+    if (count > MATCH_SEARCH_LEAF) {
+        int half = count / 2;
+        lir_op_t *upper = lir_op_local_label(m, TEMP_LABEL);
+        lir_operand_t *first = integer_operand(ranges[half].lo, kind);
+        OP_PUSH(lir_op_new(is_uint ? LIR_OPCODE_BUGE : LIR_OPCODE_BGE, subject, first, upper->output));
+        linear_match_search(m, subject, kind, ranges, half, miss);
+        OP_PUSH(upper);
+        linear_match_search(m, subject, kind, ranges + half, count - half, miss);
+        return;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        linear_match_range_t *range = &ranges[i];
+        if (range->lo == range->hi) {
+            OP_PUSH(lir_op_new(LIR_OPCODE_BEE, subject, integer_operand(range->lo, kind), range->handle));
+            continue;
+        }
+        // the ranges ascend: what is below this one is in none of those behind it
+        OP_PUSH(lir_op_new(lt, subject, integer_operand(range->lo, kind), miss));
+        OP_PUSH(lir_op_new(le, subject, integer_operand(range->hi, kind), range->handle));
+    }
+    OP_PUSH(lir_op_bal(miss));
+}
+
 static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operand_t *target) {
     ast_match_t *match_expr = expr.value;
 
@@ -4148,17 +4282,39 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
         assert(subject_operand);
     }
 
+    // The tests of all cases come first, then what the cases do. A test that fails goes on to the next op.
+    slice_t *handles = slice_new(); // lir_operand_t*, the label of each case
     SLICE_FOR(match_expr->cases) {
-        // .@MATCH_79.case_handle_end
-        char *handle_start_ident = label_ident_with_unique(str_connect(match_start_ident, CASE_HANDLE));
-        lir_op_t *handle_start = lir_op_label(handle_start_ident, true);
-        lir_op_t *handle_end = lir_op_label(str_connect(handle_start_ident, LABEL_END_SUFFIX), true);
+        slice_push(handles, lir_op_label(label_ident_with_unique(str_connect(match_start_ident, CASE_HANDLE)), true)->output);
+    }
+    lir_operand_t *last_handle = handles->count > 0 ? handles->take[handles->count - 1] : match_end->output;
 
+    linear_match_range_t *ranges = NULL;
+    int range_count = 0;
+    if (match_expr->subject && handles->count > 1) {
+        type_t subject_type = match_expr->subject->type;
+        if (subject_type.kind == TYPE_ENUM) {
+            subject_type = subject_type.enum_->element_type;
+        }
+        if (is_integer(subject_type.kind)) {
+            range_count = linear_match_ranges(match_expr, subject_type.kind, handles, &ranges);
+        }
+        if (range_count > 0) {
+            lir_operand_t *value = subject_operand;
+            if (match_expr->subject->type.kind == TYPE_ENUM) {
+                value = temp_var_operand_with_alloc(m, subject_type);
+                OP_PUSH(lir_op_move(value, subject_operand));
+            }
+            linear_match_search(m, value, subject_type.kind, ranges, range_count, last_handle);
+            free(ranges);
+        }
+    }
+
+    SLICE_FOR(match_expr->cases) {
         ast_match_case_t *match_case = SLICE_VALUE(match_expr->cases);
-
         // 最后一条分支不需要进行 check, 直接进入 handle body
-        if (match_case->is_default || _i == match_expr->cases->count - 1) {
-            goto LINEAR_HANDLE_BODY;
+        if (range_count > 0 || match_case->is_default || _i == match_expr->cases->count - 1) {
+            break;
         }
 
         for (int i = 0; i < match_case->cond_list->length; ++i) {
@@ -4190,12 +4346,17 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
             }
 
             lir_operand_t *cond_target = linear_expr(m, *cond_expr, NULL);
-            OP_PUSH(lir_op_new(LIR_OPCODE_BEE, bool_operand(true), cond_target, handle_start->output));
+            OP_PUSH(lir_op_new(LIR_OPCODE_BEE, bool_operand(true), cond_target, handles->take[_i]));
         }
+    }
+    if (range_count == 0) {
+        OP_PUSH(lir_op_bal(last_handle));
+    }
 
-        OP_PUSH(lir_op_bal(handle_end->output));
-    LINEAR_HANDLE_BODY:
-        OP_PUSH(handle_start);
+    SLICE_FOR(match_expr->cases) {
+        ast_match_case_t *match_case = SLICE_VALUE(match_expr->cases);
+        lir_symbol_label_t *handle = ((lir_operand_t *) handles->take[_i])->value;
+        OP_PUSH(lir_op_label(handle->ident, true));
 
         if (match_expr->subject && match_expr->subject->assert_type == AST_CALL && match_case->insert_auto_as) {
             assert(match_case->handle_body->count > 0);
@@ -4222,8 +4383,6 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
         linear_body(m, match_case->handle_body);
         // 只要运行了 exec， 就直接结束 case 而不是继续执行。
         OP_PUSH(lir_op_bal(match_end->output));
-        // default 逻辑, 不需要添加 handle end, 其必定会进入 handle_expr, 然后退出 match
-        OP_PUSH(handle_end); // case_end
     }
 
     match_end->line = m->current_line + 1;
