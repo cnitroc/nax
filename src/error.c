@@ -2,6 +2,9 @@
 #include "module_index.h"
 #include <stdarg.h>
 
+_Thread_local jmp_buf *error_catch = NULL;
+_Thread_local module_t *error_module = NULL;
+
 jmp_buf test_compiler_jmp_buf = {0};
 int test_has_compiler_error = 0;
 char test_error_msg[2048] = {0};
@@ -93,6 +96,11 @@ void dump_global_errorf(char *rel_path, int line, int column, char *format, ...)
 void dump_errors_exit(module_t *m) {
     if (m->errors->count == 0) {
         return;
+    }
+
+    if (error_catch) {
+        error_module = m;
+        longjmp(*error_catch, 1);
     }
 
     // 将所有的错误按格式输出即可

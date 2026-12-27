@@ -17,6 +17,7 @@ static bool calls(char *name, char *callee) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
     assert_true(calls("main.main", "main.total"));
     assert_true(!calls("main.total", RT_CALL_MALLOC));

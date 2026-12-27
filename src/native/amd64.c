@@ -1095,9 +1095,8 @@ static slice_t *amd64_native_uitof(closure_t *c, lir_op_t *op) {
     } else {
         // cvtsi2sd takes a signed number, so one from 2^63 on is converted as its half, and doubled. The bit that the
         // half loses goes into its lowest one, which only the rounding sees
-        static int64_t uitof_count = 0;
         char *cvt = output->size == DWORD ? "cvtsi2ss" : "cvtsi2sd";
-        char *name = dsprintf(".uitof.%lld", (long long) uitof_count++);
+        char *name = dsprintf(".uitof.%d", c->label_count++);
         char *high_ident = local_sym_with_fn(c, dsprintf("%s.high", name));
         char *even_ident = local_sym_with_fn(c, dsprintf("%s.even", name));
         char *end_ident = local_sym_with_fn(c, dsprintf("%s.end", name));
@@ -1801,8 +1800,7 @@ static slice_t *amd64_native_memcpy(closure_t *c, lir_op_t *op) {
         return operations;
     }
 
-    static int64_t memcpy_count = 0;
-    char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%lld", (long long) memcpy_count++));
+    char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%d", c->memcpy_count++));
     amd64_asm_operand_t *count = AMD64_REG(reg_select(((reg_t *) ((lir_operand_t *) inputs->take[2])->value)->index, TYPE_UINT64));
     amd64_asm_operand_t *src_operand = AMD64_REG(src);
     amd64_asm_operand_t *dst_operand = AMD64_REG(dst);

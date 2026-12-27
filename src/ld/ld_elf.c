@@ -740,84 +740,87 @@ static bool ld_elf_section_base_discarded(
            LD_ELF_DEBUG_SECTION_SKIP;
 }
 
+static void ld_elf_mark_object_discarded_sections(ld_elf_backend_t *backend, ld_elf_object_t *object) {
+    for (size_t j = 0; j < object->section_count; j++) {
+        object->sections[j].discarded =
+                ld_elf_section_base_discarded(
+                        backend, &object->sections[j]);
+        object->sections[j].link_order_discard_state = 0U;
+    }
+
+    /*
+     * The ELF gABI requires a SHF_LINK_ORDER contribution to disappear
+     * when its associated input section disappears.  The parser already
+     * rejected cycles, so a three-state chain walk computes the same
+     * fixed point in linear time, including multi-level dependencies.
+     *
+     * Zig commit 738d2be9 only formats the L flag and does not implement
+     * this rule; the propagation follows the ELF gABI and GNU/lld linker
+     * behavior rather than claiming to be a Zig translation.
+     */
+    for (size_t j = 1; j < object->section_count; j++) {
+        ld_elf_section_t *section = &object->sections[j];
+        if ((section->header.sh_flags & LD_ELF_SHF_LINK_ORDER) == 0U ||
+            section->link_order_discard_state == 2U) {
+            continue;
+        }
+
+        uint32_t cursor = (uint32_t) j;
+        while (cursor != LD_ELF_SHN_UNDEF) {
+            ld_elf_section_t *current = &object->sections[cursor];
+            if ((current->header.sh_flags &
+                 LD_ELF_SHF_LINK_ORDER) == 0U ||
+                current->discarded ||
+                current->link_order_discard_state != 0U) {
+                break;
+            }
+            current->link_order_discard_state = 1U;
+            cursor = current->header.sh_link;
+        }
+
+        bool discarded = cursor != LD_ELF_SHN_UNDEF &&
+                         object->sections[cursor].discarded;
+        cursor = (uint32_t) j;
+        while (cursor != LD_ELF_SHN_UNDEF) {
+            ld_elf_section_t *current = &object->sections[cursor];
+            if (current->link_order_discard_state != 1U) break;
+            current->discarded = discarded;
+            current->link_order_discard_state = 2U;
+            cursor = current->header.sh_link;
+        }
+    }
+    ld_elf_update_eh_frame_liveness(object);
+}
+
 static void ld_elf_mark_discarded_sections(ld_elf_backend_t *backend) {
     for (size_t i = 0; i < backend->ctx->objects.count; i++) {
         ld_elf_object_t *object = backend->ctx->objects.items[i];
-        if (!object->selected) continue;
-        for (size_t j = 0; j < object->section_count; j++) {
-            object->sections[j].discarded =
-                    ld_elf_section_base_discarded(
-                            backend, &object->sections[j]);
-            object->sections[j].link_order_discard_state = 0U;
-        }
-
-        /*
-         * The ELF gABI requires a SHF_LINK_ORDER contribution to disappear
-         * when its associated input section disappears.  The parser already
-         * rejected cycles, so a three-state chain walk computes the same
-         * fixed point in linear time, including multi-level dependencies.
-         *
-         * Zig commit 738d2be9 only formats the L flag and does not implement
-         * this rule; the propagation follows the ELF gABI and GNU/lld linker
-         * behavior rather than claiming to be a Zig translation.
-         */
-        for (size_t j = 1; j < object->section_count; j++) {
-            ld_elf_section_t *section = &object->sections[j];
-            if ((section->header.sh_flags & LD_ELF_SHF_LINK_ORDER) == 0U ||
-                section->link_order_discard_state == 2U) {
-                continue;
-            }
-
-            uint32_t cursor = (uint32_t) j;
-            while (cursor != LD_ELF_SHN_UNDEF) {
-                ld_elf_section_t *current = &object->sections[cursor];
-                if ((current->header.sh_flags &
-                     LD_ELF_SHF_LINK_ORDER) == 0U ||
-                    current->discarded ||
-                    current->link_order_discard_state != 0U) {
-                    break;
-                }
-                current->link_order_discard_state = 1U;
-                cursor = current->header.sh_link;
-            }
-
-            bool discarded = cursor != LD_ELF_SHN_UNDEF &&
-                             object->sections[cursor].discarded;
-            cursor = (uint32_t) j;
-            while (cursor != LD_ELF_SHN_UNDEF) {
-                ld_elf_section_t *current = &object->sections[cursor];
-                if (current->link_order_discard_state != 1U) break;
-                current->discarded = discarded;
-                current->link_order_discard_state = 2U;
-                cursor = current->header.sh_link;
-            }
-        }
-    }
-
-    for (size_t i = 0; i < backend->ctx->objects.count; i++) {
-        ld_elf_object_t *object = backend->ctx->objects.items[i];
-        if (object->selected) ld_elf_update_eh_frame_liveness(object);
+        if (object->selected) ld_elf_mark_object_discarded_sections(backend, object);
     }
 }
 
-static bool ld_elf_symbol_has_live_reference(const ld_elf_object_t *object,
-                                             uint32_t symbol_index) {
-    bool referenced = false;
+enum {
+    LD_ELF_REFERENCE_SEEN = 1U,
+    LD_ELF_REFERENCE_LIVE = 2U,
+};
+
+/* For every symbol of the object: is there a relocation against it, and one that stays in the output. */
+static uint8_t *ld_elf_object_references(const ld_elf_object_t *object) {
+    uint8_t *references = calloc(object->symbol_count ? object->symbol_count : 1U, 1U);
+    if (!references) return NULL;
     for (size_t i = 1; i < object->section_count; i++) {
         const ld_elf_section_t *section = &object->sections[i];
         for (size_t j = 0; j < section->relocation_count; j++) {
-            if (section->relocations[j].symbol_index != symbol_index) continue;
-            referenced = true;
-            if (section->relocations[j].x86_tls_pair_follower) continue;
-            if (!section->discarded &&
-                ld_elf_relocation_is_live(section,
-                                          &section->relocations[j])) {
-                return true;
-            }
+            const ld_elf_relocation_t *relocation = &section->relocations[j];
+            uint8_t *reference = &references[relocation->symbol_index];
+            if (*reference & LD_ELF_REFERENCE_LIVE) continue;
+            *reference |= LD_ELF_REFERENCE_SEEN;
+            if (relocation->x86_tls_pair_follower) continue;
+            if (!section->discarded && ld_elf_relocation_is_live(section, relocation))
+                *reference |= LD_ELF_REFERENCE_LIVE;
         }
     }
-    /* Preserve ELF undefined declarations which have no relocation site. */
-    return !referenced;
+    return references;
 }
 
 static int ld_elf_record_definition(ld_elf_backend_t *backend,
@@ -875,35 +878,51 @@ static int ld_elf_record_definition(ld_elf_backend_t *backend,
                        object->display_name);
 }
 
+static int ld_elf_record_object_undefined_references(ld_elf_backend_t *backend, ld_elf_object_t *object) {
+    for (size_t j = 1; j < object->section_count; j++) {
+        for (size_t k = 0;
+             k < object->sections[j].relocation_count; k++) {
+            object->sections[j].relocations[k].ifunc_irelative = false;
+        }
+    }
+    uint8_t *references = ld_elf_object_references(object);
+    if (!references) {
+        return ld_elf_fail(backend->ctx, LD_IO_ERROR,
+                           "out of memory resolving the symbols of '%s'",
+                           object->display_name);
+    }
+    int status = LD_OK;
+    for (size_t j = 0; j < object->symbol_count; j++) {
+        ld_elf_symbol_t *symbol = &object->symbols[j];
+        /* Preserve ELF undefined declarations which have no relocation site. */
+        if (!ld_elf_symbol_is_global(symbol) || !symbol->name[0] ||
+            !ld_elf_symbol_is_undefined(symbol) ||
+            references[symbol->index] == LD_ELF_REFERENCE_SEEN) {
+            continue;
+        }
+        ld_elf_global_t *global =
+                ld_elf_global_get(backend, symbol->name, true);
+        if (!global) {
+            status = ld_elf_fail(backend->ctx, LD_IO_ERROR,
+                                 "out of memory resolving ELF symbol '%s'",
+                                 symbol->name);
+            break;
+        }
+        symbol->resolved = global;
+        global->referenced = true;
+        if (symbol->binding != LD_ELF_STB_WEAK)
+            global->strong_reference = true;
+    }
+    free(references);
+    return status;
+}
+
 static int ld_elf_record_undefined_references(ld_elf_backend_t *backend) {
     for (size_t i = 0; i < backend->ctx->objects.count; i++) {
         ld_elf_object_t *object = backend->ctx->objects.items[i];
         if (!object->selected) continue;
-        for (size_t j = 1; j < object->section_count; j++) {
-            for (size_t k = 0;
-                 k < object->sections[j].relocation_count; k++) {
-                object->sections[j].relocations[k].ifunc_irelative = false;
-            }
-        }
-        for (size_t j = 0; j < object->symbol_count; j++) {
-            ld_elf_symbol_t *symbol = &object->symbols[j];
-            if (!ld_elf_symbol_is_global(symbol) || !symbol->name[0] ||
-                !ld_elf_symbol_is_undefined(symbol) ||
-                !ld_elf_symbol_has_live_reference(object, symbol->index)) {
-                continue;
-            }
-            ld_elf_global_t *global =
-                    ld_elf_global_get(backend, symbol->name, true);
-            if (!global) {
-                return ld_elf_fail(backend->ctx, LD_IO_ERROR,
-                                   "out of memory resolving ELF symbol '%s'",
-                                   symbol->name);
-            }
-            symbol->resolved = global;
-            global->referenced = true;
-            if (symbol->binding != LD_ELF_STB_WEAK)
-                global->strong_reference = true;
-        }
+        int status = ld_elf_record_object_undefined_references(backend, object);
+        if (status != LD_OK) return status;
     }
     return LD_OK;
 }
@@ -930,6 +949,24 @@ static int ld_elf_record_entry_reference(ld_elf_backend_t *backend) {
     return LD_OK;
 }
 
+static int ld_elf_record_object_definitions(ld_elf_backend_t *backend, ld_elf_object_t *object) {
+    for (size_t j = 0; j < object->symbol_count; j++) {
+        ld_elf_symbol_t *symbol = &object->symbols[j];
+        symbol->resolved = NULL;
+        symbol->got_index = LD_ELF_NO_GOT;
+        symbol->gottp_index = LD_ELF_NO_GOT;
+        symbol->tlsgd_index = LD_ELF_NO_GOT;
+        symbol->pltgot_index = LD_ELF_NO_GOT;
+        symbol->common_offset = 0U;
+        if (!ld_elf_symbol_is_global(symbol) || !symbol->name[0]) continue;
+        if (ld_elf_symbol_is_undefined(symbol)) continue;
+        if (symbol->section && symbol->section->discarded) continue;
+        int status = ld_elf_record_definition(backend, object, symbol);
+        if (status != LD_OK) return status;
+    }
+    return LD_OK;
+}
+
 static int ld_elf_rebuild_globals(ld_elf_backend_t *backend) {
     ld_elf_resolve_comdat_groups(backend);
     ld_elf_mark_discarded_sections(backend);
@@ -944,20 +981,8 @@ static int ld_elf_rebuild_globals(ld_elf_backend_t *backend) {
     for (size_t i = 0; i < backend->ctx->objects.count; i++) {
         ld_elf_object_t *object = backend->ctx->objects.items[i];
         if (!object->selected) continue;
-        for (size_t j = 0; j < object->symbol_count; j++) {
-            ld_elf_symbol_t *symbol = &object->symbols[j];
-            symbol->resolved = NULL;
-            symbol->got_index = LD_ELF_NO_GOT;
-            symbol->gottp_index = LD_ELF_NO_GOT;
-            symbol->tlsgd_index = LD_ELF_NO_GOT;
-            symbol->pltgot_index = LD_ELF_NO_GOT;
-            symbol->common_offset = 0U;
-            if (!ld_elf_symbol_is_global(symbol) || !symbol->name[0]) continue;
-            if (ld_elf_symbol_is_undefined(symbol)) continue;
-            if (symbol->section && symbol->section->discarded) continue;
-            int status = ld_elf_record_definition(backend, object, symbol);
-            if (status != LD_OK) return status;
-        }
+        int status = ld_elf_record_object_definitions(backend, object);
+        if (status != LD_OK) return status;
     }
 
     int status = ld_elf_record_undefined_references(backend);
@@ -989,46 +1014,136 @@ static int ld_elf_rebuild_globals(ld_elf_backend_t *backend) {
     return ld_elf_record_entry_reference(backend);
 }
 
-static int ld_elf_extract_archives(ld_elf_backend_t *backend) {
-    while (true) {
-        int status = ld_elf_rebuild_globals(backend);
-        if (status != LD_OK) return status;
-        ld_elf_object_t *best_object = NULL;
-        unsigned best_rank = UINT_MAX;
-        for (size_t i = 0; i < backend->ctx->objects.count; i++) {
-            ld_elf_object_t *object = backend->ctx->objects.items[i];
-            if (!object->lazy || object->selected) continue;
-            for (size_t j = object->first_global_symbol;
-                 j < object->symbol_count; j++) {
-                ld_elf_symbol_t *symbol = &object->symbols[j];
-                if (!ld_elf_symbol_is_definition(symbol) || !symbol->name[0])
-                    continue;
-                ld_elf_global_t *global = ld_elf_global_get(
-                        backend, symbol->name, false);
-                bool regular_overrides_common =
-                        global && global->common && global->common_reference &&
-                        symbol->entry.st_shndx != LD_ELF_SHN_COMMON;
-                if (!global ||
-                    (!global->strong_reference &&
-                     !regular_overrides_common) ||
-                    global->synthetic != LD_ELF_SYNTHETIC_NONE) {
-                    continue;
-                }
-                if (global->definition && !global->common) continue;
-                unsigned rank = symbol->entry.st_shndx == LD_ELF_SHN_COMMON
-                                        ? 2U
-                                        : (symbol->binding == LD_ELF_STB_WEAK ? 1U : 0U);
-                if (!best_object || rank < best_rank) {
-                    best_object = object;
-                    best_rank = rank;
-                }
+/*
+ * A selected member can change what the other objects contribute: a COMDAT group drops the sections of a later one, a CIE
+ * makes an equal one and its references dead. Two definitions that do not go together are reported in the order of the
+ * objects. The globals are built again for such a member, any other one only adds to them.
+ */
+static bool ld_elf_member_needs_rebuild(ld_elf_backend_t *backend, const ld_elf_object_t *object) {
+    if (object->group_count != 0U) return true;
+    for (size_t i = 1; i < object->section_count; i++) {
+        const ld_elf_section_t *section = &object->sections[i];
+        if (!ld_elf_is_eh_frame_section(section)) continue;
+        for (size_t j = 0; j < section->eh_record_count; j++) {
+            const ld_elf_eh_record_t *record = &section->eh_records[j];
+            if (!record->cie) continue;
+            for (size_t k = 0; k < section->relocation_count; k++) {
+                if (ld_elf_relocation_is_in_eh_record(&section->relocations[k], record)) return true;
             }
         }
-        if (!best_object) break;
-        status = ld_elf_select_object(backend->ctx, best_object);
-        if (status != LD_OK) return status;
     }
-    return ld_elf_rebuild_globals(backend);
+    for (size_t i = object->first_global_symbol; i < object->symbol_count; i++) {
+        const ld_elf_symbol_t *symbol = &object->symbols[i];
+        if (!ld_elf_symbol_is_definition(symbol) || !symbol->name[0]) continue;
+        const ld_elf_global_t *global = ld_elf_global_get(backend, symbol->name, false);
+        if (!global) continue;
+        if (symbol->entry.st_shndx == LD_ELF_SHN_COMMON) {
+            if (global->common && global->common_tls != (symbol->type == LD_ELF_STT_TLS)) return true;
+        } else if (symbol->binding != LD_ELF_STB_WEAK && global->definition && !global->definition_weak) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int ld_elf_add_member(ld_elf_backend_t *backend, ld_elf_object_t *object) {
+    if (ld_elf_member_needs_rebuild(backend, object)) return ld_elf_rebuild_globals(backend);
+    ld_elf_mark_object_discarded_sections(backend, object);
+    int status = ld_elf_relocation_prepare_x86_tls_sequences(backend->ctx, object);
+    if (status == LD_OK) status = ld_elf_record_object_definitions(backend, object);
+    if (status == LD_OK) status = ld_elf_record_object_undefined_references(backend, object);
+    return status;
+}
+
+/* A definition in an archive member that is not selected yet. */
+typedef struct ld_elf_lazy_definition {
+    const char *name;
+    ld_elf_object_t *object;
+    size_t object_index;
+    unsigned rank;
+    struct ld_elf_lazy_definition *next; /* of the same name */
+    UT_hash_handle hh;
+} ld_elf_lazy_definition_t;
+
+static int ld_elf_index_lazy_definitions(ld_elf_backend_t *backend, ld_elf_lazy_definition_t **items,
+                                         ld_elf_lazy_definition_t **index) {
+    size_t count = 0U;
+    for (size_t i = 0; i < backend->ctx->objects.count; i++) {
+        const ld_elf_object_t *object = backend->ctx->objects.items[i];
+        if (object->lazy && !object->selected && object->symbol_count > object->first_global_symbol)
+            count += object->symbol_count - object->first_global_symbol;
+    }
+    if (count == 0U) return LD_OK;
+    ld_elf_lazy_definition_t *item = *items = calloc(count, sizeof(**items));
+    if (!item) return ld_elf_fail(backend->ctx, LD_IO_ERROR, "out of memory indexing ELF archive symbols");
+    for (size_t i = 0; i < backend->ctx->objects.count; i++) {
+        ld_elf_object_t *object = backend->ctx->objects.items[i];
+        if (!object->lazy || object->selected) continue;
+        for (size_t j = object->first_global_symbol; j < object->symbol_count; j++) {
+            const ld_elf_symbol_t *symbol = &object->symbols[j];
+            if (!ld_elf_symbol_is_definition(symbol) || !symbol->name[0]) continue;
+            item->name = symbol->name;
+            item->object = object;
+            item->object_index = i;
+            item->rank = symbol->entry.st_shndx == LD_ELF_SHN_COMMON
+                                 ? 2U
+                                 : (symbol->binding == LD_ELF_STB_WEAK ? 1U : 0U);
+            ld_elf_lazy_definition_t *first = NULL;
+            size_t length = strlen(item->name);
+            unsigned hash;
+            HASH_VALUE(item->name, length, hash);
+            HASH_FIND_BYHASHVALUE(hh, *index, item->name, length, hash, first);
+            if (first) {
+                item->next = first->next;
+                first->next = item;
+            } else {
+                HASH_ADD_KEYPTR_BYHASHVALUE(hh, *index, item->name, length, hash, item);
+            }
+            item++;
+        }
+    }
+    return LD_OK;
+}
+
+/* The member to select next: of the best rank, and of those the first one in the order of the inputs. */
+static ld_elf_object_t *ld_elf_next_member(ld_elf_backend_t *backend, ld_elf_lazy_definition_t *index) {
+    const ld_elf_lazy_definition_t *best = NULL;
+    ld_elf_global_t *global, *temporary;
+    HASH_ITER(hh, backend->globals, global, temporary) {
+        bool common_reference = global->common && global->common_reference;
+        if ((!global->strong_reference && !common_reference) || global->synthetic != LD_ELF_SYNTHETIC_NONE ||
+            (global->definition && !global->common)) {
+            continue;
+        }
+        const ld_elf_lazy_definition_t *item = NULL;
+        HASH_FIND(hh, index, global->name, global->hh.keylen, item);
+        for (; item; item = item->next) {
+            if (item->object->selected) continue;
+            /* only a regular definition takes the place of a common one */
+            if (!global->strong_reference && item->rank == 2U) continue;
+            if (!best || item->rank < best->rank ||
+                (item->rank == best->rank && item->object_index < best->object_index)) {
+                best = item;
+            }
+        }
+    }
+    return best ? best->object : NULL;
+}
+
+static int ld_elf_extract_archives(ld_elf_backend_t *backend) {
+    ld_elf_lazy_definition_t *items = NULL, *index = NULL;
+    int status = ld_elf_index_lazy_definitions(backend, &items, &index);
+    if (status == LD_OK) status = ld_elf_rebuild_globals(backend);
+    while (status == LD_OK) {
+        ld_elf_object_t *object = ld_elf_next_member(backend, index);
+        if (!object) break;
+        status = ld_elf_select_object(backend->ctx, object);
+        if (status == LD_OK) status = ld_elf_add_member(backend, object);
+    }
+    HASH_CLEAR(hh, index);
+    free(items);
+    /* the order of the globals is the order of the objects, not the one in which the members were found */
+    return status == LD_OK ? ld_elf_rebuild_globals(backend) : status;
 }
 
 static int ld_elf_merge_object_flags(ld_elf_backend_t *backend) {

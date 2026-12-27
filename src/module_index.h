@@ -45,6 +45,9 @@ package_unit_t *package_unit_load(char *package_dir, toml_table_t *package_conf)
 
 void package_unit_reset();
 
+// the text of a source file, the scan of its package may have read it
+char *module_source_read(char *source_path);
+
 module_unit_t *package_unit_find_module(package_unit_t *pu, char *module_path);
 
 /**

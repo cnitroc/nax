@@ -1,6 +1,31 @@
 #include "sha256.h"
 
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+
+// CommonCrypto uses the sha256 instructions of the cpu, as lld does it
+void ld_sha256(const void *data, size_t size, uint8_t digest[32]) {
+    const uint8_t *bytes = data;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    while (size > 0) {
+        CC_LONG take = size > (1U << 30) ? (1U << 30) : (CC_LONG) size;
+        CC_SHA256_Update(&ctx, bytes, take);
+        bytes += take;
+        size -= take;
+    }
+    CC_SHA256_Final(digest, &ctx);
+}
+#else
+
 #include <string.h>
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bit_count;
+    uint8_t block[64];
+    size_t block_len;
+} ld_sha256_t;
 
 static const uint32_t k[64] = {
         0x428a2f98,
@@ -123,7 +148,7 @@ static void transform(ld_sha256_t *ctx, const uint8_t block[64]) {
     ctx->state[7] += h;
 }
 
-void ld_sha256_init(ld_sha256_t *ctx) {
+static void ld_sha256_init(ld_sha256_t *ctx) {
     static const uint32_t initial[8] = {
             0x6a09e667,
             0xbb67ae85,
@@ -139,7 +164,7 @@ void ld_sha256_init(ld_sha256_t *ctx) {
     ctx->block_len = 0;
 }
 
-void ld_sha256_update(ld_sha256_t *ctx, const void *data, size_t size) {
+static void ld_sha256_update(ld_sha256_t *ctx, const void *data, size_t size) {
     const uint8_t *bytes = data;
     ctx->bit_count += (uint64_t) size * 8U;
     while (size > 0) {
@@ -158,7 +183,7 @@ void ld_sha256_update(ld_sha256_t *ctx, const void *data, size_t size) {
     }
 }
 
-void ld_sha256_final(ld_sha256_t *ctx, uint8_t digest[32]) {
+static void ld_sha256_final(ld_sha256_t *ctx, uint8_t digest[32]) {
     uint64_t bit_count = ctx->bit_count;
     uint8_t padding[128] = {0x80};
     size_t padding_len = ctx->block_len < 56U ? 56U - ctx->block_len : 120U - ctx->block_len;
@@ -179,3 +204,4 @@ void ld_sha256(const void *data, size_t size, uint8_t digest[32]) {
     ld_sha256_update(&ctx, data, size);
     ld_sha256_final(&ctx, digest);
 }
+#endif

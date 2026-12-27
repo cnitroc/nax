@@ -383,7 +383,7 @@ void debug_closure_interval(closure_t *c, char *stage) {
            c->linkident);
     for (int reg_id = 1; reg_id < alloc_reg_count(); ++reg_id) {
         reg_t *reg = alloc_regs[reg_id];
-        interval_t *interval = table_get(c->interval_table, reg->name);
+        interval_t *interval = c->reg_intervals[reg_id];
         assert(interval);
         int parent_index = 0;
         char *parent_ident = "";
@@ -424,7 +424,7 @@ void debug_closure_interval(closure_t *c, char *stage) {
 
     for (int i = 0; i < c->var_defs->count; ++i) {
         lir_var_t *var = c->var_defs->take[i];
-        interval_t *interval = table_get(c->interval_table, var->ident);
+        interval_t *interval = interval_of(c, var);
         debug_interval_var(interval, stage);
     }
 

@@ -21,6 +21,7 @@ static inline int64_t rtype_tagged_union_gc_bits(int64_t gc_bits_offset, int64_t
 
 static inline rtype_t reflect_type(type_t t);
 
+// the hash of a text that names the type, the text itself is never made
 static inline int64_t type_hash(type_t t) {
     if (t.kind == TYPE_FN && t.fn->env) return hash_string(t.fn->env->ident);
     if (t.ident_kind == TYPE_IDENT_DEF || t.ident_kind == TYPE_IDENT_INTERFACE || t.ident_kind == TYPE_IDENT_UNKNOWN) { // 存在 ident 优先基于 ident 计算 hash, 而不是递归解析
@@ -31,131 +32,83 @@ static inline int64_t type_hash(type_t t) {
         }
 
         // t.ident.param1.param2
-        char *str = t.ident;
+        uint32_t hash = hash_append(HASH_INIT, t.ident);
         for (int i = 0; i < t.args->length; ++i) {
             type_t *arg = ct_list_value(t.args, i);
-            str = dsprintf("%s.%" PRId64, str, type_hash(*arg));
+            hash = hash_append_int(hash_append(hash, "."), type_hash(*arg));
         }
-
-        return hash_string(str);
+        return hash;
     }
 
     if (is_origin_kind(t.kind)) {
         return hash_string(type_kind_str[t.kind]);
     }
 
-    if (t.kind == TYPE_REF) {
-        char *str = dsprintf("ref.%" PRId64, type_hash(t.ptr->value_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_PTR) {
-        char *str = dsprintf("ptr.%" PRId64, type_hash(t.ptr->value_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_VEC) {
-        char *str = dsprintf("vec.%" PRId64, type_hash(t.vec->element_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_CHAN) {
-        char *str = dsprintf("chan.%" PRId64, type_hash(t.chan->element_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_ARR) {
-        char *str = dsprintf("arr.%" PRId64 "_%" PRId64, t.array->length,
-                             type_hash(t.array->element_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_MAP) {
-        char *str = dsprintf("map.%" PRId64 "_%" PRId64,
-                             type_hash(t.map->key_type),
-                             type_hash(t.map->value_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_SET) {
-        char *str = dsprintf("set.%" PRId64, type_hash(t.set->element_type));
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_TUPLE) {
-        char *str = dsprintf("tuple");
-        for (int i = 0; i < t.tuple->elements->length; ++i) {
-            type_t *element_type = ct_list_value(t.tuple->elements, i);
-            str = str_connect(
-                    str, dsprintf(".%" PRId64, type_hash(*element_type)));
-        }
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_STRUCT) {
-        char *str = dsprintf("struct");
-        if (t.ident) {
-            str = str_connect(str, t.ident);
-        } else {
+    uint32_t hash = HASH_INIT;
+    switch (t.kind) {
+        case TYPE_REF:
+            return hash_append_int(hash_append(hash, "ref."), type_hash(t.ptr->value_type));
+        case TYPE_PTR:
+            return hash_append_int(hash_append(hash, "ptr."), type_hash(t.ptr->value_type));
+        case TYPE_VEC:
+            return hash_append_int(hash_append(hash, "vec."), type_hash(t.vec->element_type));
+        case TYPE_CHAN:
+            return hash_append_int(hash_append(hash, "chan."), type_hash(t.chan->element_type));
+        case TYPE_SET:
+            return hash_append_int(hash_append(hash, "set."), type_hash(t.set->element_type));
+        case TYPE_ARR:
+            hash = hash_append_int(hash_append(hash, "arr."), t.array->length);
+            return hash_append_int(hash_append(hash, "_"), type_hash(t.array->element_type));
+        case TYPE_MAP:
+            hash = hash_append_int(hash_append(hash, "map."), type_hash(t.map->key_type));
+            return hash_append_int(hash_append(hash, "_"), type_hash(t.map->value_type));
+        case TYPE_TUPLE:
+            hash = hash_append(hash, "tuple");
+            for (int i = 0; i < t.tuple->elements->length; ++i) {
+                type_t *element_type = ct_list_value(t.tuple->elements, i);
+                hash = hash_append_int(hash_append(hash, "."), type_hash(*element_type));
+            }
+            return hash;
+        case TYPE_STRUCT:
+            hash = hash_append(hash, "struct");
+            if (t.ident) {
+                return hash_append(hash, t.ident);
+            }
             for (int i = 0; i < t.struct_->properties->length; ++i) {
                 struct_property_t *p = ct_list_value(t.struct_->properties, i);
-                str = str_connect(
-                        str, dsprintf("%s.%" PRId64, p->name,
-                                      type_hash(p->type)));
+                hash = hash_append_int(hash_append(hash_append(hash, p->name), "."), type_hash(p->type));
             }
-        }
-        return hash_string(str);
+            return hash;
+        case TYPE_FN:
+            hash = hash_append(hash, t.fn->is_x ? "xfn." : "fn.");
+            hash = hash_append_int(hash, type_hash(t.fn->return_type));
+            for (int i = 0; i < t.fn->param_types->length; ++i) {
+                type_t *param_type = ct_list_value(t.fn->param_types, i);
+                hash = hash_append_int(hash_append(hash, "."), type_hash(*param_type));
+            }
+            return hash;
+        case TYPE_UNION:
+            hash = hash_append(hash, "union");
+            for (int i = 0; i < t.union_->elements->length; ++i) {
+                type_t *element_type = ct_list_value(t.union_->elements, i);
+                hash = hash_append_int(hash_append(hash, "."), type_hash(*element_type));
+            }
+            return hash;
+        case TYPE_TAGGED_UNION:
+            hash = hash_append(hash, "tagged_union");
+            for (int i = 0; i < t.tagged_union->elements->length; ++i) {
+                tagged_union_element_t *element = ct_list_value(t.tagged_union->elements, i);
+                hash = hash_append(hash_append(hash_append(hash, "."), element->tag), ".");
+                hash = hash_append_int(hash, type_hash(element->type));
+            }
+            return hash;
+        case TYPE_INTERFACE: // ident right
+            hash = hash_append(hash, "interface");
+            return t.ident ? hash_append(hash, t.ident) : hash;
+        default:
+            // 默认情况，返回基于类型种类的哈希 (string, anyptr, ..)
+            return hash_string(type_kind_str[t.kind]);
     }
-
-    if (t.kind == TYPE_FN) {
-        char *str = dsprintf("%s.%" PRId64, t.fn->is_x ? "xfn" : "fn", type_hash(t.fn->return_type));
-        for (int i = 0; i < t.fn->param_types->length; ++i) {
-            type_t *param_type = ct_list_value(t.fn->param_types, i);
-            str = str_connect(
-                    str, dsprintf(".%" PRId64, type_hash(*param_type)));
-        }
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_UNION) {
-        char *str = dsprintf("union");
-        for (int i = 0; i < t.union_->elements->length; ++i) {
-            type_t *element_type = ct_list_value(t.union_->elements, i);
-            str = str_connect(
-                    str, dsprintf(".%" PRId64, type_hash(*element_type)));
-        }
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_TAGGED_UNION) {
-        char *str = dsprintf("tagged_union");
-        for (int i = 0; i < t.tagged_union->elements->length; ++i) {
-            tagged_union_element_t *element = ct_list_value(t.tagged_union->elements, i);
-            str = str_connect(
-                    str, dsprintf(".%s.%" PRId64, element->tag,
-                                  type_hash(element->type)));
-        }
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_INTERFACE) { // ident right
-        char *str = dsprintf("interface");
-        if (t.ident) {
-            str = str_connect(str, t.ident);
-        }
-        return hash_string(str);
-    }
-
-    if (t.kind == TYPE_STRING) {
-        return hash_string("string");
-    }
-
-    if (t.kind == TYPE_ANYPTR) {
-        return hash_string("anyptr");
-    }
-
-    // 默认情况，返回基于类型种类的哈希
-    return hash_string(type_kind_str[t.kind]);
 }
 
 static inline rtype_t rtype_origin(type_t t) {
@@ -558,28 +511,39 @@ static inline int64_t rtype_array_gc_bits(int64_t gc_bits_offset, int64_t *offse
     return last_ptr_offset;
 }
 
-static inline void *type_recycle_check(module_t *m, type_t *t, struct sc_map_s64 *visited) {
-    if (t->ident) {
-        // check ident
-        if (sc_map_get_s64(visited, t->ident)) { // recycle
-            return t->ident;
-        }
+// a type with an ident the recursion check is in, and the one around it
+typedef struct type_path_t {
+    char *ident;
+    struct type_path_t *outer;
+} type_path_t;
 
-        sc_map_put_s64(visited, t->ident, 1);
+// the ident of a type that holds itself by value, NULL when there is none
+static inline void *type_recycle_check(module_t *m, type_t *t, type_path_t *outer) {
+    type_path_t path = {.ident = t->ident, .outer = outer};
+    if (t->ident) {
+        for (type_path_t *in = outer; in; in = in->outer) {
+            if (str_equal(in->ident, t->ident)) { // recycle
+                return t->ident;
+            }
+        }
+        outer = &path;
     }
 
     if (t->kind == TYPE_STRUCT) {
         type_struct_t *s = t->struct_;
         for (int i = 0; i < s->properties->length; ++i) {
             struct_property_t *p = ct_list_value(s->properties, i);
+            if (p->type.kind != TYPE_STRUCT && p->type.kind != TYPE_ARR && p->type.kind != TYPE_IDENT) {
+                continue; // holds no other type by value
+            }
 
-            void *temp = type_recycle_check(m, &p->type, visited);
+            void *temp = type_recycle_check(m, &p->type, outer);
             if (temp != NULL) {
                 return temp;
             }
         }
     } else if (t->kind == TYPE_ARR) {
-        return type_recycle_check(m, &t->array->element_type, visited);
+        return type_recycle_check(m, &t->array->element_type, outer);
     } else if (t->kind == TYPE_IDENT && t->ident_kind != TYPE_IDENT_GENERICS_PARAM) {
         symbol_t *symbol = symbol_table_get(t->ident);
         assert(symbol);
@@ -600,7 +564,7 @@ static inline void *type_recycle_check(module_t *m, type_t *t, struct sc_map_s64
         }
 
 
-        void *temp = type_recycle_check(m, &typedef_stmt->type_expr, visited);
+        void *temp = type_recycle_check(m, &typedef_stmt->type_expr, outer);
         if (temp != NULL) {
             return temp;
         }
@@ -608,11 +572,6 @@ static inline void *type_recycle_check(module_t *m, type_t *t, struct sc_map_s64
         if (stack_pushed && m->infer_type_args_stack) {
             stack_pop(m->infer_type_args_stack);
         }
-    }
-
-    if (t->ident) {
-        // remove
-        sc_map_del_s64(visited, t->ident);
     }
 
     return NULL;
@@ -908,27 +867,73 @@ static inline rtype_t reflect_type(type_t t) {
     return rtype;
 }
 
+// an empty registry of types
+static inline void ct_rtype_init() {
+    ct_rtype_list = ct_list_new(sizeof(rtype_t));
+    ct_rtype_slots_cap = 1024;
+    ct_rtype_slots = mallocz(ct_rtype_slots_cap * sizeof(uint32_t));
+    ct_rtype_used = mallocz(ct_rtype_slots_cap * sizeof(atomic_bool));
+    ct_rtype_used_early = slice_new();
+}
+
+// the index of the registered type with this hash in ct_rtype_list, -1 when there is none
+static inline int64_t ct_rtype_find(int64_t hash) {
+    uint32_t mask = ct_rtype_slots_cap - 1;
+    for (uint32_t i = (uint32_t) hash & mask; ct_rtype_slots[i]; i = (i + 1) & mask) {
+        int64_t index = (int64_t) ct_rtype_slots[i] - 1;
+        if (((rtype_t *) ct_list_value(ct_rtype_list, index))->hash == hash) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+static inline void ct_rtype_slot_put(int64_t index) {
+    uint32_t mask = ct_rtype_slots_cap - 1;
+    uint32_t i = (uint32_t) ((rtype_t *) ct_list_value(ct_rtype_list, index))->hash & mask;
+    while (ct_rtype_slots[i]) {
+        i = (i + 1) & mask;
+    }
+    ct_rtype_slots[i] = (uint32_t) index + 1;
+}
+
+// the last type of ct_rtype_list gets its slot
+static inline void ct_rtype_index_last() {
+    int64_t length = (int64_t) ct_rtype_list->length;
+    if (length * 2 <= ct_rtype_slots_cap) {
+        ct_rtype_slot_put(length - 1);
+        return;
+    }
+    ct_rtype_slots_cap *= 2;
+    ct_rtype_slots = mallocz(ct_rtype_slots_cap * sizeof(uint32_t));
+    atomic_bool *used = mallocz(ct_rtype_slots_cap * sizeof(atomic_bool));
+    memcpy(used, ct_rtype_used, length * sizeof(atomic_bool));
+    ct_rtype_used = used;
+    for (int64_t index = 0; index < length; ++index) {
+        ct_rtype_slot_put(index);
+    }
+}
+
 static inline void ct_register_rtype(type_t t) {
     if (t.kind == TYPE_IDENT) { // 未递归完成，无法完成注册。
         return;
     }
 
     int64_t hash = type_hash(t);
-    bool exists = table_exist(ct_rtype_table, itoa(hash));
     //    log_debug("module %s, add rtype %ld -> %s, exists %d", m->ident, hash, type_format(t), exists);
-    if (!exists) {
+    if (ct_rtype_find(hash) < 0) {
+        assertf(!ct_rtype_frozen, "type %s is not registered before the backend", type_format(t));
         rtype_t rtype = reflect_type(t);
         assert(rtype.gc_heap_size >= 0);
         assert(rtype.hash == hash);
         rtype_push(rtype);
-        // the index plus one, a pointer into ct_rtype_list would dangle once the list grows
-        table_set(ct_rtype_table, itoa(rtype.hash), (void *) ct_rtype_list->length);
+        ct_rtype_index_last();
     }
 }
 
 // the index of a registered rtype in ct_rtype_list
 static inline int64_t ct_rtype_index(int64_t hash) {
-    int64_t index = (int64_t) table_get(ct_rtype_table, itoa(hash)) - 1;
+    int64_t index = ct_rtype_find(hash);
     assertf(index >= 0, "rtype %ld is not registered", hash);
     return index;
 }
@@ -941,23 +946,16 @@ static inline bool ct_rtype_has_ptr(type_t t) {
 
 // The checker registers every type it meets, ten thousand in a large program and most of them fn types. The program can
 // only ask for those whose hash or place in rt_rtype_data its code and data hold, and for what they are made of: only
-// these are written. Every hash that goes into the program passes here.
-// Returns the place of the rtype in rt_rtype_data, -1 when the type is not registered yet.
-static inline int64_t ct_rtype_use(int64_t hash) {
-    char *key = itoa(hash);
-    int64_t place = (int64_t) table_get(ct_rtype_used_table, key);
-    if (place == 0) {
-        int64_t index = (int64_t) table_get(ct_rtype_table, key);
-        if (index == 0) {
-            slice_push(ct_rtype_used_early, (void *) hash);
-            return -1;
-        }
-        rtype_t rtype = *(rtype_t *) ct_list_value(ct_rtype_list, index - 1);
-        ct_list_push(ct_rtype_used, &rtype);
-        place = ct_rtype_used->length;
-        table_set(ct_rtype_used_table, key, (void *) place);
+// these are written. Every hash that goes into the program passes here, from any thread.
+static inline void ct_rtype_use(int64_t hash) {
+    int64_t index = ct_rtype_find(hash);
+    if (index >= 0) {
+        atomic_store_explicit(&ct_rtype_used[index], true, memory_order_relaxed);
+        return;
     }
-    return place - 1;
+    pthread_mutex_lock(&ct_rtype_used_early_lock);
+    slice_push(ct_rtype_used_early, (void *) hash);
+    pthread_mutex_unlock(&ct_rtype_used_early_lock);
 }
 
 // the hash of a type for the program to look up
@@ -975,24 +973,57 @@ static inline int64_t rtype_hashes_size(rtype_t *rtype) {
     return rtype->length * (int64_t) sizeof(int64_t);
 }
 
-// Once all code is assembled: ct_rtype_list becomes the rtypes in use, and ct_data and the strtable get what they refer
-// to, in a program with .n code: the gc bits are for its gc and the types within for its reflection, ct_has_fn. Until here ct_data holds what every registered rtype refers to and nothing else.
-static inline void ct_rtypes_collect() {
-    for (uint64_t i = 0; i < ct_rtype_list->length; ++i) { // the runtime picks these by their kind
+// a type the program carries, todo gets its index when it was not known as one
+static inline void ct_rtype_collect(slice_t *todo, int64_t hash) {
+    int64_t index = ct_rtype_find(hash);
+    if (index < 0 || atomic_load_explicit(&ct_rtype_used[index], memory_order_relaxed)) {
+        return;
+    }
+    atomic_store_explicit(&ct_rtype_used[index], true, memory_order_relaxed);
+    slice_push(todo, (void *) index);
+}
+
+/**
+ * Once the program is compiled: ct_rtype_list keeps the rtypes in use, in the order they were registered in, and ct_data
+ * and the strtable get what they refer to, in a program with .n code: the gc bits are for its gc and the types within
+ * for its reflection, ct_has_fn. Until here ct_data holds what every registered rtype refers to and nothing else.
+ * Returns the place in the new list for each index of the old one.
+ */
+static inline int64_t *ct_rtypes_collect() {
+    slice_t *todo = slice_new();
+    for (int64_t i = 0; i < ct_rtype_list->length; ++i) {
         rtype_t *rtype = ct_list_value(ct_rtype_list, i);
         bool made_of_others = rtype->kind > TYPE_STRING && rtype->kind <= TYPE_ENUM && rtype->kind != TYPE_ANYPTR;
-        if (!made_of_others) ct_rtype_use(rtype->hash);
+        if (!made_of_others || atomic_load_explicit(&ct_rtype_used[i], memory_order_relaxed)) {
+            atomic_store_explicit(&ct_rtype_used[i], true, memory_order_relaxed); // the runtime picks some by their kind
+            slice_push(todo, (void *) i);
+        }
     }
-    slice_t *early = ct_rtype_used_early;
-    ct_rtype_used_early = slice_new();
-    SLICE_FOR(early) {
-        ct_rtype_use((int64_t) SLICE_VALUE(early));
+    SLICE_FOR(ct_rtype_used_early) {
+        ct_rtype_collect(todo, (int64_t) SLICE_VALUE(ct_rtype_used_early));
+    }
+    for (int i = 0; ct_has_fn && i < todo->count; ++i) { // it grows by the types within
+        rtype_t *rtype = ct_list_value(ct_rtype_list, (int64_t) todo->take[i]);
+        int64_t size = rtype_hashes_size(rtype);
+        uint8_t *hashes = ct_data + rtype->hashes_offset;
+        for (int64_t j = 0; rtype->kind == TYPE_STRUCT && j < rtype->length; ++j) {
+            ct_rtype_collect(todo, ((rtype_field_t *) hashes)[j].hash);
+        }
+        for (int64_t j = 0; rtype->kind != TYPE_STRUCT && j < size / (int64_t) sizeof(int64_t); ++j) {
+            ct_rtype_collect(todo, ((int64_t *) hashes)[j]);
+        }
     }
 
     uint8_t *registered = ct_data;
     ct_data = NULL;
-    for (uint64_t i = 0; i < ct_rtype_used->length; ++i) { // it grows by the types within
-        rtype_t rtype = *(rtype_t *) ct_list_value(ct_rtype_used, i);
+    list_t *list = ct_list_new(sizeof(rtype_t));
+    int64_t *places = mallocz((ct_rtype_list->length + 1) * sizeof(int64_t));
+    for (int64_t i = 0; i < ct_rtype_list->length; ++i) {
+        if (!atomic_load_explicit(&ct_rtype_used[i], memory_order_relaxed)) {
+            places[i] = -1;
+            continue;
+        }
+        rtype_t rtype = *(rtype_t *) ct_list_value(ct_rtype_list, i);
         if (!ct_has_fn) {
             rtype.malloc_gc_bits_offset = -1;
             rtype.hashes_offset = -1;
@@ -1007,24 +1038,19 @@ static inline void ct_rtypes_collect() {
         if (size > 0) {
             uint8_t *from = registered + rtype.hashes_offset;
             rtype.hashes_offset = data_put(from, size);
-            if (rtype.kind == TYPE_STRUCT) {
-                for (int64_t j = 0; j < rtype.length; ++j) {
-                    rtype_field_t field = ((rtype_field_t *) from)[j];
-                    ct_rtype_use(field.hash);
-                    ((rtype_field_t *) CTDATA(rtype.hashes_offset))[j].name_offset = strtable_put((char *) field.name_offset);
-                }
-            } else {
-                for (int64_t j = 0; j < size / (int64_t) sizeof(int64_t); ++j) {
-                    ct_rtype_use(((int64_t *) from)[j]);
-                }
+            for (int64_t j = 0; rtype.kind == TYPE_STRUCT && j < rtype.length; ++j) {
+                char *name = (char *) ((rtype_field_t *) from)[j].name_offset;
+                ((rtype_field_t *) CTDATA(rtype.hashes_offset))[j].name_offset = strtable_put(name);
             }
         }
-        *(rtype_t *) ct_list_value(ct_rtype_used, i) = rtype;
+        places[i] = list->length;
+        ct_list_push(list, &rtype);
     }
 
-    ct_rtype_list = ct_rtype_used;
+    ct_rtype_list = list;
     ct_rtype_count = ct_rtype_list->length;
     ct_rtype_size = ct_rtype_count * sizeof(rtype_t);
+    return places;
 }
 
 #endif //NAX_SRC_RTYPE_H_

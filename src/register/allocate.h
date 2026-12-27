@@ -12,11 +12,25 @@
     set_pos(block_pos, _index, _pos); \
     set_pos(use_pos, _index, _pos);
 
+// an interval with a register that did not end yet, with what the walk asks of it at every step
+typedef struct {
+    interval_t *interval;
+    int next; // up to there it stays in the list it is in: where the range at hand ends, or the next one starts
+    uint8_t assigned;
+    uint8_t alloc_type;
+} live_t;
+
+// in the order they came to the list
+typedef struct {
+    live_t *items;
+    int count;
+    int cap;
+} live_list_t;
+
 typedef struct {
     linked_t *unhandled;
-    linked_t *handled;
-    linked_t *active;
-    linked_t *inactive;
+    live_list_t active; // the ones that cover the start of current
+    live_list_t inactive; // the ones in a hole there
     interval_t *current; // 正在分配的寄存器
     slice_t *call_ids; // ids of the calls, ascending, when a value lives across a call in a callee-saved register
 } allocate_t;

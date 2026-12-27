@@ -10,6 +10,7 @@
 #include "src/error.h"
 #include "src/macro/expand.h"
 #include "src/module_index.h"
+#include "src/parallel.h"
 #include "utils/helper.h"
 
 static void analyzer_var_decl(module_t *m, ast_var_decl_t *var_decl, bool redeclare_check);
@@ -332,7 +333,7 @@ static char *analyzer_resolve_global_typedef(module_t *m, analyzer_scope_t *scop
     }
 
     // builtin 中的全局类型
-    s = table_get(symbol_table, ident);
+    s = symbol_table_get_noref(ident);
     if (s != NULL) {
         analyzer_scope_access_assert(m, scope, s, ident);
         // 不需要改写使用的名称了
@@ -698,7 +699,7 @@ static bool analyzer_special_type_rewrite(module_t *m, type_t *type) {
  */
 local_ident_t *local_ident_new(module_t *m, symbol_type_t type, void *decl, string ident) {
     // unique ident
-    string unique_ident = var_unique_ident(m, ident);
+    string unique_ident = local_unique_ident(m, ident);
 
     local_ident_t *local = NEW(local_ident_t);
     local->ident = ident;
@@ -717,7 +718,7 @@ local_ident_t *local_ident_new(module_t *m, symbol_type_t type, void *decl, stri
     slice_push(m->analyzer_current->locals, local);
 
     // 添加到全局符号表
-    symbol_table_set(local->unique_ident, type, decl, true);
+    symbol_table_put(local->unique_ident, type, decl, true, NULL, true);
 
     return local;
 }
@@ -1120,9 +1121,6 @@ static void analyzer_current_init(module_t *m, ast_fndef_t *fndef) {
     m->analyzer_current = current;
 }
 
-// every asm label gets a lir label of its own
-static uint64_t asm_label_seq = 0;
-
 // a label is found by its name and the macro expansion it was written in
 static char *analyzer_asm_label_key(char *ident, uint32_t mark) {
     return dsprintf("%s#%u", ident, mark);
@@ -1388,7 +1386,8 @@ static void analyzer_asm_body(module_t *m, ast_fndef_t *fndef) {
         char *key = analyzer_asm_label_key(label->ident, label->mark);
         ANALYZER_ASSERTF(!table_exist(labels, key), "label '%s' redeclared", label->ident);
 
-        label->unique = dsprintf("%s.asm.%s.%" PRIu64, fndef->symbol_name, label->ident, ++asm_label_seq);
+        // every asm label gets a lir label of its own
+        label->unique = dsprintf("%s.asm.%s.%d", fndef->symbol_name, label->ident, m->analyzer_locals++);
         table_set(labels, key, label);
         slice_push(label_stmts, stmt);
     }
@@ -1412,29 +1411,15 @@ static void analyzer_asm_body(module_t *m, ast_fndef_t *fndef) {
 }
 
 /**
- * 全局 fn (main/module fn) 到 name 已经提前加入到了符号表中。不需要重新调整，主要是对 param 和 body 进行处理即可
- * @param m
- * @param fndef
+ * What the others see of a global fn, before any body is analyzed
  */
-static void analyzer_global_fndef(module_t *m, ast_fndef_t *fndef) {
-    analyzer_current_init(m, fndef);
-    m->analyzer_global = fndef;
+static void analyzer_global_fndecl(module_t *m, ast_fndef_t *fndef) {
     fndef->is_local = false;
-    m->current_line = fndef->line;
-    m->current_column = fndef->column;
 
-    // generics fn 需要在 pre_infer 后
+    // generics fn 需要在 infer_declarations 后
     if (fndef->generics_params) {
         fndef->is_generics = true;
     }
-
-    if (fndef->is_tpl) {
-        assert(fndef->body == NULL);
-    }
-
-    analyzer_type(m, &fndef->return_type);
-
-    analyzer_begin_scope(m);
 
     // 类型定位，在 analyzer 阶段, alias 类型会被添加上 module 生成新 ident
     // fn vec<T>.vec_len() -> fn vec_len(vec<T> self)
@@ -1458,6 +1443,26 @@ static void analyzer_global_fndef(module_t *m, ast_fndef_t *fndef) {
             symbol_typedef_add_method(fndef->impl_type.ident, fndef->symbol_name, fndef);
         }
     }
+}
+
+/**
+ * 全局 fn (main/module fn) 到 name 已经提前加入到了符号表中。不需要重新调整，主要是对 param 和 body 进行处理即可
+ * @param m
+ * @param fndef
+ */
+static void analyzer_global_fndef(module_t *m, ast_fndef_t *fndef) {
+    analyzer_current_init(m, fndef);
+    m->analyzer_global = fndef;
+    m->current_line = fndef->line;
+    m->current_column = fndef->column;
+
+    if (fndef->is_tpl) {
+        assert(fndef->body == NULL);
+    }
+
+    analyzer_type(m, &fndef->return_type);
+
+    analyzer_begin_scope(m);
 
     if (fndef->is_naked) {
         analyzer_naked_regs(m, fndef, fndef->params);
@@ -1584,8 +1589,8 @@ static void analyzer_local_fndef(module_t *m, ast_fndef_t *fndef) {
     // A closure expression has one code symbol. Its value belongs to the enclosing expression.
     fndef->fn_name = ANONYMOUS_FN_NAME;
     fndef->fn_name_with_pkg = ident_with_prefix(m->ident, fndef->fn_name);
-    fndef->symbol_name = var_unique_ident(m, fndef->fn_name);
-    symbol_table_set(fndef->symbol_name, SYMBOL_FN, fndef, true);
+    fndef->symbol_name = local_unique_ident(m, fndef->fn_name);
+    symbol_table_put(fndef->symbol_name, SYMBOL_FN, fndef, true, NULL, true);
 
     analyzer_type(m, &fndef->return_type);
 
@@ -1657,7 +1662,7 @@ static bool analyzer_as_star_or_builtin_ident(module_t *m, analyzer_scope_t *sco
     }
 
     // - builtin 产生的全局符号
-    symbol_t *s = table_get(symbol_table, ident->literal);
+    symbol_t *s = symbol_table_get_noref(ident->literal);
     if (s != NULL) {
         analyzer_scope_access_assert(m, scope, s, ident->literal);
         // builtin global Symbol does not require symbol rewriting
@@ -1740,7 +1745,7 @@ static void rewrite_select_expr(module_t *m, ast_expr_t *expr) {
         analyzer_scope_t scope = analyzer_name_scope(m, ident->source, ident->mark, ident->literal);
 
         char *current_module_ident = ident_with_prefix(scope.module->ident, ident->literal);
-        symbol_t *s = table_get(symbol_table, current_module_ident);
+        symbol_t *s = symbol_table_get_noref(current_module_ident);
         if (s != NULL) {
             analyzer_scope_access_assert(m, &scope, s, ident->literal);
             ident->literal = current_module_ident; // 找到了则修改为全局名称
@@ -2193,6 +2198,16 @@ static void analyzer_typedef_stmt(module_t *m, ast_typedef_stmt_t *stmt) {
     slice_push(m->ast_typedefs, stmt);
 }
 
+// the names in the initializer are those of the file that declares the const
+static void analyzer_global_const(module_t *m, ast_constdef_stmt_t *constdef) {
+    source_file_t *current = m->current_source;
+    module_set_current_source(m, constdef->source);
+    analyzer_expr(m, constdef->right);
+    // right must literal
+    ANALYZER_ASSERTF(constdef->right->assert_type == AST_EXPR_LITERAL, "const cannot be initialized");
+    module_set_current_source(m, current);
+}
+
 static void analyzer_constant_propagation(module_t *m, ast_expr_t *expr) {
     assert(expr->assert_type == AST_EXPR_IDENT);
     ast_ident *ident = expr->value;
@@ -2204,13 +2219,13 @@ static void analyzer_constant_propagation(module_t *m, ast_expr_t *expr) {
     }
 
     ast_constdef_stmt_t *constdef_stmt = s->ast_value;
-    ANALYZER_ASSERTF(constdef_stmt->processing == false, " const initialization cycle");
-
-    constdef_stmt->processing = true;
-    analyzer_expr(m, constdef_stmt->right);
-    constdef_stmt->processing = false;
-
-    ANALYZER_ASSERTF(constdef_stmt->right->assert_type == AST_EXPR_LITERAL, "const cannot be initialized");
+    if (constdef_stmt->right->assert_type != AST_EXPR_LITERAL) {
+        // a global const an initializer names before its own declaration was analyzed
+        ANALYZER_ASSERTF(constdef_stmt->processing == false, " const initialization cycle");
+        constdef_stmt->processing = true;
+        analyzer_global_const(s->owner, constdef_stmt);
+        constdef_stmt->processing = false;
+    }
     ast_literal_t *right_literal = constdef_stmt->right->value;
 
     ast_literal_t *literal = NEW(ast_literal_t);
@@ -2501,7 +2516,7 @@ static void analyzer_stmt(module_t *m, ast_stmt_t *stmt) {
  * @param m
  * @param stmt_list
  */
-static void analyzer_module_decls(module_t *m, slice_t *stmt_list, slice_t *fn_list, slice_t *typedef_list) {
+static void analyzer_module_decls(module_t *m, slice_t *stmt_list, slice_t *fn_list, slice_t *impl_symbols) {
     // 跳过 import 语句开始计算, 不直接使用 analyzer stmt, 因为 module 中不需要这么多表达式
     for (int i = 0; i < stmt_list->count; ++i) {
         ast_stmt_t *stmt = stmt_list->take[i];
@@ -2531,10 +2546,7 @@ static void analyzer_module_decls(module_t *m, slice_t *stmt_list, slice_t *fn_l
 
         if (stmt->assert_type == AST_STMT_CONSTDEF) {
             // 已经在 module_build 注册进 global symbol 中，此处不需要进行特殊处理
-            ast_constdef_stmt_t *constdef_stmt = stmt->value;
-            analyzer_expr(m, constdef_stmt->right);
-            // right must literal
-            ANALYZER_ASSERTF(constdef_stmt->right->assert_type == AST_EXPR_LITERAL, "const cannot be initialized");
+            analyzer_global_const(m, stmt->value);
             continue;
         }
 
@@ -2573,7 +2585,7 @@ static void analyzer_module_decls(module_t *m, slice_t *stmt_list, slice_t *fn_l
 
             analyzer_type(m, &typedef_stmt->type_expr);
 
-            slice_push(typedef_list, typedef_stmt);
+            slice_push(m->ast_typedefs, typedef_stmt);
             continue;
         }
 
@@ -2614,8 +2626,10 @@ static void analyzer_module_decls(module_t *m, slice_t *stmt_list, slice_t *fn_l
 
                 fndef->symbol_name = str_connect_by(impl_type_ident, symbol_name, IMPL_CONNECT_IDENT);
 
-                symbol_t *s = symbol_table_set_module(fndef->symbol_name, SYMBOL_FN, fndef, m, fndef->is_pub);
-                ANALYZER_ASSERTF(s, "ident '%s' redeclared", fndef->symbol_name);
+                ANALYZER_ASSERTF(!symbol_table_get_noref(fndef->symbol_name), "ident '%s' redeclared",
+                                 fndef->symbol_name);
+                symbol_t *s = symbol_table_put(fndef->symbol_name, SYMBOL_FN, fndef, false, m, fndef->is_pub);
+                slice_push(impl_symbols, s);
             }
 
             slice_push(fn_list, fndef);
@@ -2636,19 +2650,28 @@ static void analyzer_module_decls(module_t *m, slice_t *stmt_list, slice_t *fn_l
     }
 }
 
+typedef struct {
+    module_t *module;
+    source_file_t *source; // declares fndef
+    ast_fndef_t *fndef;
+    slice_t *typedefs; // the typedefs inside of fndef
+} analyzer_item_t;
+
 /**
  * 全局符号收集完成后，开始对 fndef body 进行符号定位与改写
- * A body is analyzed with the import scope of the file declaring it
+ * A body is analyzed with the import scope of the file declaring it. It reads the declarations and writes its own ast.
  */
-static void analyzer_module_bodies(module_t *m, slice_t *fn_list) {
-    for (int i = 0; i < fn_list->count; ++i) {
-        ast_fndef_t *fndef = fn_list->take[i];
+static void analyzer_item_run(void *ctx, int i) {
+    analyzer_item_t *item = (analyzer_item_t *) ctx + i;
 
-        // m->ast_fndefs 包含了当前 module 中的所有函数，嵌套定义的函数都进行了平铺
-        slice_push(m->ast_fndefs, fndef);
-
-        analyzer_global_fndef(m, fndef);
-    }
+    // each fn has its own place in the source, scopes and errors
+    module_t *m = COPY_NEW(module_t, item->module);
+    module_set_current_source(m, item->source);
+    m->errors = slice_new();
+    m->ast_typedefs = item->typedefs = slice_new();
+    m->analyzer_fn = i;
+    m->analyzer_locals = 0;
+    analyzer_global_fndef(m, item->fndef);
 }
 
 /**
@@ -2669,12 +2692,10 @@ static void analyzer_main(module_t *m) {
             continue;
         }
 
-        if (main_fn) {
-            m->current_line = fn->line;
-            m->current_column = fn->column;
-            ANALYZER_ASSERTF(false, "module %s declares multiple 'main' functions",
-                             m->display_ident ? m->display_ident : m->ident);
-        }
+        m->current_line = fn->line;
+        m->current_column = fn->column;
+        ANALYZER_ASSERTF(!main_fn, "module %s declares multiple 'main' functions",
+                         m->display_ident ? m->display_ident : m->ident);
 
         main_fn = fn;
     }
@@ -2696,30 +2717,64 @@ static void analyzer_main(module_t *m) {
     main_fn->linkid = FN_MAIN_LINKID;
 }
 
-void analyzer(module_t *m) {
-    m->current_line = 0;
-    m->current_column = 0;
+/**
+ * The declarations of all modules first, one after the other. Then the bodies of all fns, on all cores.
+ */
+void analyzer(slice_t *modules) {
+    slice_t **impl_symbols = mallocz(sizeof(slice_t *) * modules->count);
+    int count = 0;
+    for (int i = 0; i < modules->count; ++i) {
+        module_t *m = modules->take[i];
+        m->current_line = 0;
+        m->current_column = 0;
+        m->ast_typedefs = slice_new();
+        impl_symbols[i] = slice_new();
 
-    slice_t *typedef_list = slice_new();
-
-    // 1. collect every part's top-level declarations first, otherwise cross-file forward references
-    //    would depend on file enumeration order
-    for (int i = 0; i < m->sources->count; ++i) {
-        source_file_t *sf = m->sources->take[i];
-        module_set_current_source(m, sf);
-        analyzer_module_decls(m, sf->stmt_list, sf->fn_list, typedef_list);
+        // every part's top-level declarations first, otherwise cross-file forward references would depend on file
+        // enumeration order
+        SLICE_FOR(m->sources) {
+            source_file_t *sf = SLICE_VALUE(m->sources);
+            module_set_current_source(m, sf);
+            analyzer_module_decls(m, sf->stmt_list, sf->fn_list, impl_symbols[i]);
+            count += sf->fn_list->count;
+        }
     }
 
-    m->ast_typedefs = typedef_list;
-
-    // 2. then analyze function bodies, each with its own file's import scope
-    for (int i = 0; i < m->sources->count; ++i) {
-        source_file_t *sf = m->sources->take[i];
-        module_set_current_source(m, sf);
-        analyzer_module_bodies(m, sf->fn_list);
+    analyzer_item_t *items = mallocz(sizeof(analyzer_item_t) * (count + 1));
+    analyzer_item_t *item = items;
+    for (int i = 0; i < modules->count; ++i) {
+        module_t *m = modules->take[i];
+        for (int j = 0; j < m->sources->count; ++j) {
+            source_file_t *sf = m->sources->take[j];
+            SLICE_FOR(sf->fn_list) {
+                *item = (analyzer_item_t) {.module = m, .source = sf, .fndef = SLICE_VALUE(sf->fn_list)};
+                analyzer_global_fndecl(m, item->fndef);
+                // m->ast_fndefs 包含了当前 module 中的所有函数，嵌套定义的函数都进行了平铺
+                slice_push(m->ast_fndefs, item->fndef);
+                item++;
+            }
+        }
     }
 
-    if (m->type == MODULE_TYPE_MAIN) {
-        analyzer_main(m);
+    parallel_for(count, analyzer_item_run, items);
+
+    // the symbols and the typedefs in the order of the program
+    item = items;
+    for (int i = 0; i < modules->count; ++i) {
+        module_t *m = modules->take[i];
+        SLICE_FOR(impl_symbols[i]) {
+            symbol_list(SLICE_VALUE(impl_symbols[i]));
+        }
+        for (; item < items + count && item->module == m; ++item) {
+            slice_concat(m->ast_typedefs, item->typedefs);
+            slice_t *children = item->fndef->local_children;
+            SLICE_FOR(children) {
+                symbol_list(symbol_table_get_noref(((ast_fndef_t *) SLICE_VALUE(children))->symbol_name));
+            }
+        }
+
+        if (m->type == MODULE_TYPE_MAIN) {
+            analyzer_main(m);
+        }
     }
 }

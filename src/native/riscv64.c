@@ -1582,8 +1582,7 @@ static slice_t *riscv64_native_memcpy(closure_t *c, lir_op_t *op) {
 
     int64_t done = 0;
     if (size > LIR_MEMCPY_UNROLL_MAX) {
-        static int64_t memcpy_count = 0;
-        char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%lld", (long long) memcpy_count++));
+        char *loop_ident = local_sym_with_fn(c, dsprintf(".memcpy.%d", c->memcpy_count++));
         reg_t *count = ((lir_operand_t *) inputs->take[2])->value;
         done = size & ~31;
         slice_push(operations, RISCV64_INST(RV_LABEL, RO_SYM(loop_ident, true, 0, 0)));

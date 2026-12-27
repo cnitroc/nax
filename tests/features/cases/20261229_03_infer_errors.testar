@@ -1,0 +1,96 @@
+=== test_factory
+--- main.n
+fn make(int x):fn():int {
+    string s = 12
+    return fn():int {
+        return x
+    }
+}
+
+fn a():int {
+    var f = make(1)
+    return f()
+}
+
+fn b():int {
+    var f = make(2)
+    return f()
+}
+
+fn main() {
+    println(a() + b())
+}
+
+--- output.txt
+nax-test/main.n:2:17: type inconsistency, expect=string, actual=i64
+
+=== test_specialized
+--- main.n
+type pair_t<A, B> = struct{
+    A a
+    B b
+}
+
+fn make<T>(T v):pair_t<T> {
+    return pair_t<T, T>{a: v, b: v}
+}
+
+fn a() {
+    var x = make<string>('a')
+}
+
+fn b() {
+    var x = make<string>('b')
+}
+
+fn main() {
+    a()
+    b()
+}
+
+--- output.txt
+nax-test/main.n:11:17: typedef 'main.pair_t' params mismatch
+
+=== test_typedef
+--- main.n
+type pair_t<A, B> = struct{
+    A a
+    B b
+}
+
+type bad_t = struct{
+    pair_t<int> x
+    int y
+}
+
+fn a() {
+    var v = bad_t.y
+}
+
+fn b() {
+    var v = bad_t{y: 1}
+}
+
+fn main() {
+    a()
+    b()
+}
+
+--- output.txt
+nax-test/main.n:12:18: typedef 'main.pair_t' params mismatch
+
+=== test_global
+--- main.n
+type pair_t<A, B> = struct{
+    A a
+    B b
+}
+
+pair_t<int> g = pair_t<int>{}
+
+fn main() {
+    println(1)
+}
+
+--- output.txt
+nax-test/main.n:6:28: typedef 'main.pair_t' params mismatch

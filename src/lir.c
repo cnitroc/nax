@@ -17,6 +17,7 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     c->asm_build_temps = slice_new();
     c->asm_symbols = slice_new();
     c->local_imm_table = table_new();
+    c->const_table = table_new();
     c->entry = NULL;
     c->var_defs = slice_new();
     c->blocks = slice_new(); // basic_block_t
@@ -27,21 +28,17 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     c->break_labels = stack_new();
     c->defer_scopes = stack_new();
 
-    c->ssa_globals = slice_new();
-    c->ssa_globals_table = table_new();
-    c->ssa_var_blocks = table_new();
-    c->ssa_var_block_exists = table_new();
+    c->var_ids = table_new();
+    c->var_count = 0;
 
     c->match_has_ret = table_new();
 
-    c->interval_table = table_new();
 
     // 在需要使用的时候再初始化
     //    c->closure_vars = slice_new();
     //    c->closure_var_table = table_new();
 
     c->stack_offset = 0;
-    c->stack_vars = slice_new();
     c->loop_count = 0;
     c->loop_ends = slice_new();
     c->loop_headers = slice_new();
@@ -56,6 +53,173 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     c->stack_pins = table_new();
     c->callee_saved = slice_new();
     return c;
+}
+
+asm_global_symbol_t *closure_symbol_new(closure_t *c, char *key, bool is_vtable) {
+    asm_global_symbol_t *symbol = NEW(asm_global_symbol_t);
+    symbol->name = mallocz(strlen(c->module->label_prefix) + 32);
+    symbol->const_key = key;
+    symbol->is_vtable = is_vtable;
+    symbol->const_names = c->module->var_unique_count;
+    slice_push(c->asm_symbols, symbol);
+    table_set(c->const_table, key, symbol);
+    return symbol;
+}
+
+void closure_symbols_merge(module_t *m, closure_t *c, int first, int last) {
+    int made = 0;
+    slice_t *symbols = slice_new();
+    SLICE_FOR(c->asm_symbols) {
+        asm_global_symbol_t *symbol = SLICE_VALUE(c->asm_symbols);
+        char *key = symbol->const_key;
+        if (!key) {
+            slice_push(symbols, symbol);
+            continue;
+        }
+
+        asm_global_symbol_t *known = table_get(m->global_symbol_table, key);
+        if (known) {
+            strcpy(symbol->name, known->name);
+            continue;
+        }
+        int number = m->var_unique_count + (symbol->const_names - first) + made++;
+        strcpy(symbol->name, ident_with_count(m->label_prefix, symbol->is_vtable ? "vtable" : "g", number));
+        if (!symbol->is_vtable) {
+            symbol_table_set_raw_string(m, symbol->name, type_kind_new(TYPE_RAW_STRING), symbol->const_strlen);
+        }
+        symbol->const_key = NULL;
+        table_set(m->global_symbol_table, key, symbol);
+        slice_push(symbols, symbol);
+    }
+    c->asm_symbols = symbols;
+    m->var_unique_count += last - first + made;
+}
+
+uint32_t lir_var_number(closure_t *c, lir_var_t *var) {
+    var->id = (uint32_t) table_count(c->var_ids, var->ident);
+    if (!var->id) {
+        var->id = ++c->var_count;
+        table_set(c->var_ids, var->ident, (void *) (intptr_t) var->id);
+    }
+    return var->id;
+}
+
+op_index_t *op_index_new(closure_t *c) {
+    op_index_t *x = NEW(op_index_t);
+    x->c = c;
+    return x;
+}
+
+void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool nops) {
+    closure_t *c = x->c;
+    x->ops = ops;
+    slice_t *vars = slice_new();
+    // the var of each name and the place of its op, in the order of the ops
+    struct {
+        uint32_t *var;
+        uint32_t *at;
+        uint32_t cap;
+    } op_names = {0};
+    uint32_t names = 0;
+    for (int i = 0; i < n; ++i) {
+        if (dead && dead[i]) {
+            continue;
+        }
+        lir_op_vars(ops[i], LIR_VAR_ANY, vars);
+        bool params = ops[i]->code == LIR_OPCODE_FN_BEGIN;
+        if (names + (uint32_t) vars->count > op_names.cap) {
+            op_names.cap = (names + vars->count) * 2 + 1024;
+            op_names.var = realloc(op_names.var, op_names.cap * sizeof(uint32_t));
+            op_names.at = realloc(op_names.at, op_names.cap * sizeof(uint32_t));
+        }
+        for (int k = 0; k < vars->count; ++k) {
+            uint32_t id = lir_var_id(c, vars->take[k]);
+            if (!params) {
+                op_names.var[names] = id;
+                op_names.at[names++] = i;
+            }
+        }
+    }
+
+    // every var of the ops has its number now
+    x->vars_count = c->var_count + 1;
+    if (x->vars_count > x->vars_cap) {
+        x->vars_cap = x->vars_count;
+        x->vars = calloc(x->vars_cap, sizeof(var_ops_t));
+    } else {
+        memset(x->vars, 0, x->vars_count * sizeof(var_ops_t));
+    }
+
+    // the ops of each var: how many, then where its range starts, then the places. Until the ranges are known `uses` is
+    // the last op that named it, + 1
+    uint32_t places = 0;
+    for (uint32_t k = 0; k < names; ++k) {
+        var_ops_t *v = &x->vars[op_names.var[k]];
+        v->names++;
+        if (v->uses == op_names.at[k] + 1) {
+            op_names.var[k] = 0; // a var the op names again
+            continue;
+        }
+        v->uses = op_names.at[k] + 1;
+        v->uses_end++;
+        places++;
+    }
+    if (places > x->places_cap) {
+        x->places_cap = places;
+        x->places = malloc(places * sizeof(uint32_t));
+    }
+    uint32_t start = 0;
+    for (uint32_t id = 1; id < x->vars_count; ++id) {
+        var_ops_t *v = &x->vars[id];
+        uint32_t count = v->uses_end;
+        v->uses = v->uses_end = start;
+        start += count;
+    }
+    for (uint32_t k = 0; k < names; ++k) {
+        if (op_names.var[k]) {
+            x->places[x->vars[op_names.var[k]].uses_end++] = op_names.at[k];
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        lir_op_t *op = ops[i];
+        if ((dead && dead[i]) || !op->output) {
+            continue;
+        }
+        if (op->code == LIR_OPCODE_FN_BEGIN && op->output->assert_type == LIR_OPERAND_PARAMS) {
+            slice_t *params = op->output->value;
+            for (int k = 0; k < params->count; ++k) {
+                x->vars[lir_var_id(c, params->take[k])].params++;
+            }
+        } else if (op->output->assert_type == LIR_OPERAND_VAR && (nops || op->code != LIR_OPCODE_NOP)) {
+            var_ops_t *v = &x->vars[lir_var_id(c, op->output->value)];
+            v->defs++;
+            v->def = i + 1;
+        }
+    }
+}
+
+derived_t *derived_new(closure_t *c) {
+    derived_t *d = NEW(derived_t);
+    d->at = var_map_new(c);
+    return d;
+}
+
+void derived_start(derived_t *d, lir_var_t *root) {
+    for (int i = 0; i < d->count; ++i) {
+        d->at->at[d->ids[i]] = NULL;
+    }
+    d->count = 0;
+    derived_add(d, root, 0);
+}
+
+void derived_add(derived_t *d, lir_var_t *var, int64_t offset) {
+    var_map_set(d->at, var, (void *) (intptr_t) (offset * 2 + 1));
+    if (d->count == d->cap) {
+        d->cap = d->cap * 2 + 8;
+        d->ids = realloc(d->ids, d->cap * sizeof(uint32_t));
+    }
+    d->ids[d->count++] = lir_var_id(d->at->c, var);
 }
 
 lir_operand_t *lir_reg_operand(uint8_t index, type_t t) {

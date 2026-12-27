@@ -8,6 +8,11 @@ set(CMAKE_VERBOSE_MAKEFILE OFF)
 
 include(cmake/cross.cmake)
 
+# the functions of libgcc that gcc calls for atomics on arm64 need __getauxval, which musl does not have
+if (CMAKE_SYSTEM_NAME STREQUAL linux AND CMAKE_SYSTEM_PROCESSOR STREQUAL arm64)
+    add_compile_options(-mno-outline-atomics)
+endif ()
+
 file(READ "VERSION" NAX_SOURCE_VERSION)
 string(STRIP "${NAX_SOURCE_VERSION}" NAX_SOURCE_VERSION)
 set(NAX_VERSION_OVERRIDE "" CACHE STRING "Override the Nax version embedded in release artifacts")
@@ -98,7 +103,7 @@ include_directories(./include)
 include_directories(.)
 
 add_executable(nax main.c ${SRC} ${CMD} ${UTILS})
-target_link_libraries(nax m) # 链接数学计算库
+target_link_libraries(nax m pthread) # 链接数学计算库
 
 # custom golang build package npkg (optional)
 set(PACKAGE_TARGET_NAME npkg)

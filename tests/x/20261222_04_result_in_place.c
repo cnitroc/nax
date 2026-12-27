@@ -36,6 +36,7 @@ static int literal_stores(char *name) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
 
     // card: on arm64 text_from writes t itself (ssa_opt call_result_in_place), so no copy is left. With write_str

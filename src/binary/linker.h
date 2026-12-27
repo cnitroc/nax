@@ -169,17 +169,6 @@ static inline char *package_key_skip(char *ident) {
     return strncmp(ident, "__pkg_", 6) == 0 && strlen(ident) > key && ident[key] == '.' ? ident + key + 1 : ident;
 }
 
-// Whether code of a .n file is among what is compiled, for ct_has_fn.
-static inline bool program_has_fn() {
-    SLICE_FOR(symbol_fn_list) {
-        symbol_t *s = SLICE_VALUE(symbol_fn_list);
-        ast_fndef_t *fn = s->ast_value;
-        closure_t *c = fn->closure;
-        if (c && c->text_count > 0 && !fn->is_x) return true;
-    }
-    return false;
-}
-
 /**
  * 基于 symbol fn 生成基础的 fn list
  * The symbol SYMBOL_FNDEF_DATA stands at the start of the section the list goes to. COFF puts its relocations itself.

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -28,21 +29,23 @@
 #include "src/lower/abi.h"
 #include "src/lower/amd64.h"
 #include "src/lower/arm64.h"
+#include "src/lower/lower.h"
 #include "src/lower/riscv64.h"
+#include "src/macro/expand.h"
 #include "src/module_index.h"
 #include "src/native/amd64.h"
 #include "src/native/arm64.h"
 #include "src/native/riscv64.h"
+#include "src/parallel.h"
 #include "src/peephole/amd64.h"
 #include "src/peephole/arm64.h"
 #include "src/register/linearscan.h"
 #include "src/schedule.h"
-#include "src/macro/expand.h"
 #include "src/semantic/analyzer.h"
 #include "src/semantic/generics.h"
 #include "src/semantic/global_eval.h"
-#include "src/semantic/interface.h"
 #include "src/semantic/infer.h"
+#include "src/semantic/interface.h"
 #include "src/ssa.h"
 #include "src/ssa_opt.h"
 #include "utils/helper.h"
@@ -539,9 +542,7 @@ static void assembler_custom_links() {
  * 汇编器目前只支持 linux elf amd64 和 darwin macho amd64
  * @param m
  */
-static void elf_assembler_module(module_t *m) {
-    char *object_file_name = analyzer_force_unique_ident(m);
-    str_replace_char(object_file_name, '/', '.');
+static void elf_assembler_module(module_t *m, char *object_file_name) {
 
     char *output = path_join(TEMP_DIR, object_file_name);
 
@@ -603,9 +604,7 @@ static void elf_assembler_module(module_t *m) {
     m->object_file = output;
 }
 
-static void mach_assembler_module(module_t *m) {
-    char *object_file_name = analyzer_force_unique_ident(m);
-    str_replace_char(object_file_name, '/', '.');
+static void mach_assembler_module(module_t *m, char *object_file_name) {
 
     char *output = path_join(TEMP_DIR, object_file_name);
 
@@ -658,11 +657,9 @@ static void mach_assembler_module(module_t *m) {
     m->object_file = output;
 }
 
-static void coff_assembler_module_windows(module_t *m) {
+static void coff_assembler_module_windows(module_t *m, char *object_file_name) {
     assertf(BUILD_OS == OS_WINDOWS && BUILD_ARCH == ARCH_AMD64,
             "COFF assembler is only available for windows_amd64");
-    char *object_file_name = analyzer_force_unique_ident(m);
-    str_replace_char(object_file_name, '/', '.');
     char *object_with_suffix = str_connect(object_file_name, ".obj");
     char *output = path_join(TEMP_DIR, object_with_suffix);
     char error[1024] = {0};
@@ -677,17 +674,17 @@ static void coff_assembler_module_windows(module_t *m) {
     log_debug(" --> assembler: %s\n", output);
 }
 
-static void assembler_module(module_t *m) {
+static void assembler_module(module_t *m, char *object_file_name) {
     if (BUILD_OS == OS_LINUX) {
-        return elf_assembler_module(m);
+        return elf_assembler_module(m, object_file_name);
     }
 
     if (BUILD_OS == OS_DARWIN) {
-        return mach_assembler_module(m);
+        return mach_assembler_module(m, object_file_name);
     }
 
     if (BUILD_OS == OS_WINDOWS) {
-        return coff_assembler_module_windows(m);
+        return coff_assembler_module_windows(m, object_file_name);
     }
 
     assertf(false, "unsupported object format for target %s_%s",
@@ -992,6 +989,12 @@ static void custom_ld_elf_exe(slice_t *modules, char *use_ld, char *ldflags) {
 }
 
 
+#define XCRUN_SDK_PATH "xcrun --show-sdk-path 2>/dev/null"
+#define XCRUN_SDK_VERSION "xcrun --sdk macosx --show-sdk-version 2>/dev/null"
+
+// the two answers of xcrun the link reads at the end, it works them out while the program is compiled
+static FILE *sdk_version_pipe = NULL;
+
 /**
  * 查找 macOS 系统的 syslibroot 目录
  * 首先尝试使用 xcrun 命令获取 SDK 路径
@@ -1007,7 +1010,7 @@ static char *find_syslibroot() {
     return NULL;
 #else
     // 尝试使用 xcrun 命令获取 SDK 路径
-    FILE *fp = popen("xcrun --show-sdk-path 2>/dev/null", "r");
+    FILE *fp = popen(XCRUN_SDK_PATH, "r");
     if (fp) {
         char path[PATH_MAX] = {0};
         char *result = NULL;
@@ -1045,6 +1048,40 @@ static char *find_syslibroot() {
 #endif
 }
 
+#ifdef __DARWIN
+static pthread_t sdk_thread;
+
+static void *sdk_run(void *arg) {
+    (void) arg;
+    char *sysroot = find_syslibroot();
+    if (sysroot) {
+        ld_preload_system(sysroot);
+    }
+    return sysroot;
+}
+#endif
+
+// what the link of a darwin target needs of the SDK is asked for and read while the program is compiled
+static void sdk_start() {
+#ifdef __DARWIN
+    if (BUILD_OS == OS_DARWIN) {
+        sdk_version_pipe = popen(XCRUN_SDK_VERSION, "r");
+        int error = pthread_create(&sdk_thread, NULL, sdk_run, NULL);
+        assertf(!error, "cannot start a thread: %s", strerror(error));
+    }
+#endif
+}
+
+static char *sdk_sysroot() {
+#ifdef __DARWIN
+    void *sysroot = NULL;
+    pthread_join(sdk_thread, &sysroot);
+    return sysroot;
+#else
+    return NULL;
+#endif
+}
+
 // 新增函数：获取 macOS SDK 版本
 static char *get_macos_sdk_version() {
     if (BUILD_OS != OS_DARWIN) {
@@ -1055,7 +1092,7 @@ static char *get_macos_sdk_version() {
     return NULL;
 #else
     // 尝试使用 xcrun 命令获取 SDK 版本
-    FILE *fp = popen("xcrun --sdk macosx --show-sdk-version 2>/dev/null", "r");
+    FILE *fp = sdk_version_pipe;
     if (!fp) {
         log_warn("Warning: Failed to run xcrun to get SDK version (popen failed)");
         return NULL;
@@ -1144,7 +1181,7 @@ static void custom_ld_mach_exe(slice_t *modules, const char *use_ld,
     }
 
     // 获取 syslibroot 路径
-    char *syslibroot = find_syslibroot();
+    char *syslibroot = sdk_sysroot();
     char syslibroot_option[PATH_MAX + 32] = "";
     if (syslibroot) {
         snprintf(syslibroot_option, sizeof(syslibroot_option), "-syslibroot %s ", syslibroot);
@@ -1275,7 +1312,7 @@ static void ld_mach_exe(slice_t *modules, char *ldflags) {
     options.diagnostic = ld_diagnostic;
     options.min_os_version = ld_macos_version(11, 0, 0);
 
-    char *sysroot = find_syslibroot();
+    char *sysroot = sdk_sysroot();
     char *sdk_version = get_macos_sdk_version();
     options.sysroot = sysroot;
     char nax_library_path[PATH_MAX];
@@ -1345,12 +1382,7 @@ static void build_init(char *build_entry) {
     assertf(file_exists(SOURCE_PATH), "full entry file=%s not found", SOURCE_PATH);
     assertf(!dir_exists(SOURCE_PATH), "build output='%s' cannot be a directory", BUILD_OUTPUT);
 
-    // type ct_rtype_table
-    ct_rtype_table = table_new();
-    ct_rtype_list = ct_list_new(sizeof(rtype_t));
-    ct_rtype_used = ct_list_new(sizeof(rtype_t));
-    ct_rtype_used_table = table_new();
-    ct_rtype_used_early = slice_new();
+    ct_rtype_init();
     ct_rtype_data = NULL;
     ct_rtype_count = 0;
     ct_rtype_size = 0;
@@ -1378,7 +1410,48 @@ static void config_print() {
     log_debug("SOURCE_PATH: %s", SOURCE_PATH);
 }
 
-static void build_assembler(slice_t *modules) {
+// a module with more instructions than this becomes several objects, as the codegen units of rustc
+#define OBJECT_INSTS_MAX 16384
+
+typedef struct {
+    slice_t *objects; // a copy of the module for each object, with the closures that go into it
+    slice_t *names;
+} assembler_t;
+
+static void assembler_run(void *ctx, int i) {
+    assembler_t *a = ctx;
+    assembler_module(a->objects->take[i], a->names->take[i]);
+}
+
+static void assembler_add_object(assembler_t *a, module_t *m, char *name, int part, slice_t *closures) {
+    module_t *object = COPY_NEW(module_t, m);
+    object->closures = closures;
+    if (part > 0) {
+        object->asm_global_symbols = slice_new(); // the first object has the symbols of the module
+        name = dsprintf("%s.%d", name, part);
+    }
+    slice_push(a->objects, object);
+    slice_push(a->names, name);
+}
+
+// the vtables point at their rtype by its index in the list of all types, places tells where in rt_rtype_data that is
+static void vtables_locate(slice_t *modules, const int64_t *places) {
+    SLICE_FOR(modules) {
+        slice_t *symbols = ((module_t *) SLICE_VALUE(modules))->asm_global_symbols;
+        for (int i = 0; i < symbols->count; ++i) {
+            asm_global_symbol_t *symbol = symbols->take[i];
+            if (symbol->is_vtable) {
+                asm_global_reloc_t *rtype = symbol->relocs->take[0];
+                rtype->addend = places[rtype->addend] * (int64_t) sizeof(rtype_t);
+            }
+        }
+    }
+}
+
+// the objects to link, each a module_t with its object_file
+static slice_t *build_assembler(slice_t *modules) {
+    assembler_t a = {.objects = slice_new(), .names = slice_new()};
+    ct_has_fn = false;
     for (int i = 0; i < modules->count; ++i) {
         module_t *m = modules->take[i];
 
@@ -1402,6 +1475,10 @@ static void build_assembler(slice_t *modules) {
         // native closure，如果遇到 c_string, 需要在 symtab + data 中注册一条记录，然后在 .text 引用，
         // 所以有了这里的临时 closure var decls, 原则上， var_decl = global var，其和 module 挂钩
 
+        char *name = analyzer_force_unique_ident(m);
+        str_replace_char(name, '/', '.');
+        int parts = 0;
+        int insts = 0;
         slice_t *closures = slice_new();
         for (int j = 0; j < m->closures->count; ++j) {
             closure_t *c = m->closures->take[j];
@@ -1414,29 +1491,38 @@ static void build_assembler(slice_t *modules) {
             // the program entry has no caller, its link symbol is pinned by linkid
             bool is_entry = str_equal(c->fndef->symbol_name, FN_MAIN_LINKID) ||
                             (c->fndef->linkid && str_equal(c->fndef->linkid, FN_MAIN_LINKID));
-            if (s->ref_count == 0 && !is_entry) {
+            if (!s->is_used && !is_entry) {
                 continue;
             }
 
             debug_asm(c);
 
+            if (insts > OBJECT_INSTS_MAX) {
+                assembler_add_object(&a, m, name, parts++, closures);
+                closures = slice_new();
+                insts = 0;
+            }
             slice_push(closures, c);
+            insts += c->asm_operations->count;
+            ct_has_fn |= !c->fndef->is_x;
         }
-        m->closures = closures;
-
-        assembler_module(m);
+        assembler_add_object(&a, m, name, parts, closures);
     }
-
-    ct_has_fn = program_has_fn();
 
     // the runtime looks up the type of every global it is told of, collect_symdef_list
     SLICE_FOR(symbol_var_list) {
         symbol_t *s = SLICE_VALUE(symbol_var_list);
         if (symdef_needed(s)) type_hash_use(((ast_var_decl_t *) s->ast_value)->type);
     }
-    ct_rtypes_collect();
+    vtables_locate(modules, ct_rtypes_collect());
+
+    parallel_for(a.objects->count, assembler_run, &a);
+    SLICE_FOR(a.objects) {
+        callers_collect(((module_t *) SLICE_VALUE(a.objects))->closures);
+    }
 
     assembler_custom_links();
+    return a.objects;
 }
 
 static slice_t *build_modules(toml_table_t *package_conf) {
@@ -1601,14 +1687,9 @@ static slice_t *build_modules(toml_table_t *package_conf) {
         macro_expand(modules->take[i], module_table);
     }
 
-    // modules contains, 倒叙遍历处理依赖关系
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-
-        // analyzer => ast_fndefs(global)
-        // analyzer 前需要将 global symbol 注册完成，否则在 pre_infer 时找不到相关的符号
-        analyzer(m);
-    }
+    // analyzer => ast_fndefs(global)
+    // analyzer 前需要将 global symbol 注册完成，否则在 infer 时找不到相关的符号
+    analyzer(modules);
 
     // 查找 main 函数
     ast_fndef_t *main_fndef = NULL;
@@ -1699,6 +1780,94 @@ static void cleanup_temp_dir() {
     }
 }
 
+static void backend_passes(void *ctx, closure_t *c) {
+    (void) ctx;
+    arena_scratch_begin();
+    debug_lir(c, "linear");
+
+    // 构造 cfg
+    cfg(c);
+
+    debug_block_lir(c, "cfg");
+
+    // 构造 ssa
+    ssa(c);
+
+    debug_block_lir(c, "ssa");
+
+    ssa_opt(c);
+    debug_block_lir(c, "ssa_opt");
+    mark_number(c);
+
+    // lir 向 arch 靠拢
+    cross_lower(c);
+    debug_block_lir(c, "lower");
+
+    // #naked asm runs exactly in the order it is written
+    if (!c->fndef->is_naked) {
+        cross_peephole(c);
+        lir_dce(c);
+        debug_block_lir(c, "peephole");
+
+        schedule(c);
+        debug_block_lir(c, "schedule");
+    }
+
+    // 线性扫描寄存器分配
+    reg_alloc(c);
+    debug_block_lir(c, "reg_alloc");
+
+    // 基于 arch 生成汇编
+    // the assembler reads the ops and the names in them, and the gc bits of the frame
+    arena_keep_begin();
+    cross_native(c);
+    bitmap_t *gc_bits = bitmap_new(c->stack_gc_bits->size);
+    bitmap_copy(gc_bits, c->stack_gc_bits);
+    c->stack_gc_bits = gc_bits;
+    arena_keep_end();
+
+    debug_asm(c);
+}
+
+static void backend_run(void *ctx, int i) {
+    closure_task_t *task = ((closure_task_t **) ctx)[i];
+    closure_task_run(task, backend_passes, NULL);
+    arena_scratch_end(KEEP_LIR || task->view.errors->count > 0);
+}
+
+static int backend_order(const void *a, const void *b) {
+    const closure_task_t *x = *(closure_task_t *const *) a;
+    const closure_task_t *y = *(closure_task_t *const *) b;
+    int d = y->closure->operations->count - x->closure->operations->count;
+    return d ? d : x->closure->id - y->closure->id;
+}
+
+/**
+ * cfg -> ssa -> lower -> reg_alloc -> native of every closure, on all cores. A closure reads what the front end left of
+ * the others (types, symbols) and writes only its own, so the result does not depend on the threads.
+ */
+static void backend(slice_t *modules) {
+    int n;
+    closure_task_t *tasks = closure_tasks_new(modules, &n);
+
+    // the large ones first: one that starts last would run on while the other threads have nothing left
+    closure_task_t **order = mallocz(sizeof(closure_task_t *) * (n + 1));
+    for (int i = 0; i < n; ++i) {
+        order[i] = &tasks[i];
+    }
+    qsort(order, n, sizeof(closure_task_t *), backend_order);
+
+    ct_rtype_frozen = true;
+    parallel_for(n, backend_run, order);
+    ct_rtype_frozen = false;
+
+    for (int i = 0; i < n; ++i) {
+        closure_task_t *t = &tasks[i];
+        int names = closure_task_finish(t);
+        closure_symbols_merge(t->module, t->closure, t->first_name, t->first_name + names);
+    }
+}
+
 // is_archive: the archive is linked into programs this build does not see, every fn of it stays
 static void build_compiler(slice_t *modules, bool is_archive) {
     // generics pass
@@ -1715,38 +1884,10 @@ static void build_compiler(slice_t *modules, bool is_archive) {
         interface(m);
     }
 
-    // pre infer pass
-    // 优先处理 builtin_module
-    for (int i = modules->count - 1; i >= 0; --i) {
-        module_t *m = modules->take[i];
-        if (m->type == MODULE_TYPE_BUILTIN) {
-            pre_infer(m);
-        }
-    }
-
-    // module 基于广度 import 进入，倒叙遍历解决依赖问题
-    for (int i = modules->count - 1; i >= 0; --i) {
-        module_t *m = modules->take[i];
-        if (m->type == MODULE_TYPE_BUILTIN) {
-            continue;
-        }
-        pre_infer(m);
-    }
-
-    // global eval pass
-    // 对全局变量做编译期求值与内存布局初始化
-    for (int i = modules->count - 1; i >= 0; --i) {
-        module_t *m = modules->take[i];
-        global_eval(m);
-
-        infer(m);
-    }
+    infer_modules(modules);
 
     // linear: 先把所有 module 编译为 lir，inline 需要在 caller 处看到 callee 的 lir
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-        linear(m);
-    }
+    linear(modules);
 
     // fns nothing reachable from main calls skip inline, agg_opt and the backend
     if (!is_archive) {
@@ -1761,52 +1902,7 @@ static void build_compiler(slice_t *modules, bool is_archive) {
         dce_modules(modules, true);
     }
 
-    // cfg -> ssa -> lower -> reg_alloc -> native
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-
-        for (int j = 0; j < m->closures->count; ++j) {
-            closure_t *c = m->closures->take[j];
-            debug_lir(c, "linear");
-
-            // 构造 cfg
-            cfg(c);
-
-            debug_block_lir(c, "cfg");
-
-            // 构造 ssa
-            ssa(c);
-
-            debug_block_lir(c, "ssa");
-
-            ssa_opt(c);
-            debug_block_lir(c, "ssa_opt");
-            mark_number(c);
-
-            // lir 向 arch 靠拢
-            cross_lower(c);
-            debug_block_lir(c, "lower");
-
-            // #naked asm runs exactly in the order it is written
-            if (!c->fndef->is_naked) {
-                cross_peephole(c);
-                lir_dce(c);
-                debug_block_lir(c, "peephole");
-
-                schedule(c);
-                debug_block_lir(c, "schedule");
-            }
-
-            // 线性扫描寄存器分配
-            reg_alloc(c);
-            debug_block_lir(c, "reg_alloc");
-
-            // 基于 arch 生成汇编
-            cross_native(c);
-
-            debug_asm(c);
-        }
-    }
+    backend(modules);
 }
 
 
@@ -1832,7 +1928,12 @@ static void build_archive(slice_t *modules) {
         assertf(success, "Compiling Windows static library failed: %s",
                 error);
     } else {
-        char *cmd = mallocz(10240 * sizeof(char));
+        size_t cmd_size = strlen(output) + strlen(custom_link_object_path()) + 16;
+        for (int i = 0; i < modules->count; ++i) {
+            module_t *m = modules->take[i];
+            cmd_size += m->object_file ? strlen(m->object_file) + 1 : 0;
+        }
+        char *cmd = mallocz(cmd_size);
         strcpy(cmd, "ar -rcs ");
         strcat(cmd, output);
         for (int i = 0; i < modules->count; ++i) {
@@ -1888,6 +1989,10 @@ void build(char *build_entry, bool is_archive) {
     // debug
     config_print();
 
+    if (!is_archive) {
+        sdk_start();
+    }
+
     // 解析 package_conf
     toml_table_t *package_conf = NULL;
     char *package_file = path_join(WORKDIR, PACKAGE_TOML);
@@ -1901,35 +2006,35 @@ void build(char *build_entry, bool is_archive) {
     build_compiler(modules, is_archive);
 
     // 汇编
-    build_assembler(modules);
+    slice_t *objects = build_assembler(modules);
 
     // if custom ld(macos default use linker ld)
 
     if (is_archive) {
-        build_archive(modules);
+        build_archive(objects);
         cleanup_temp_dir();
         return;
     }
 
     if (strlen(USE_LD) > 0) {
         if (BUILD_OS == OS_LINUX) {
-            custom_ld_elf_exe(modules, USE_LD, LDFLAGS);
+            custom_ld_elf_exe(objects, USE_LD, LDFLAGS);
         } else if (BUILD_OS == OS_DARWIN) {
-            custom_ld_mach_exe(modules, USE_LD, LDFLAGS);
+            custom_ld_mach_exe(objects, USE_LD, LDFLAGS);
         } else {
             assertf(BUILD_OS == OS_WINDOWS,
                     "unsupported external linker target");
-            custom_ld_windows_exe(modules, USE_LD, LDFLAGS);
+            custom_ld_windows_exe(objects, USE_LD, LDFLAGS);
         }
     } else {
         if (BUILD_OS == OS_DARWIN) {
             if (BUILD_ARCH == ARCH_ARM64) {
-                ld_mach_exe(modules, LDFLAGS);
+                ld_mach_exe(objects, LDFLAGS);
             } else {
                 assertf(BUILD_ARCH == ARCH_AMD64,
                         "unsupported Darwin target architecture");
 #ifdef __DARWIN
-                custom_ld_mach_exe(modules, "ld", LDFLAGS);
+                custom_ld_mach_exe(objects, "ld", LDFLAGS);
 #else
                 assertf(false,
                         "Darwin amd64 linking requires an external Mach-O "
@@ -1937,11 +2042,11 @@ void build(char *build_entry, bool is_archive) {
 #endif
             }
         } else if (BUILD_OS == OS_LINUX) {
-            ld_elf_exe(modules, LDFLAGS);
+            ld_elf_exe(objects, LDFLAGS);
         } else {
             assertf(BUILD_OS == OS_WINDOWS,
                     "unsupported internal linker target");
-            ld_windows_exe(modules, LDFLAGS);
+            ld_windows_exe(objects, LDFLAGS);
         }
     }
 

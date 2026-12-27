@@ -26,6 +26,7 @@ static void test_basic() {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     TEST_BASIC
     assert_int_equal(constant_branches("main.spin"), 0);
     assert_int_equal(constant_branches("main.on_const"), 0);

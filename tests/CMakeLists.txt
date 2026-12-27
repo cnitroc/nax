@@ -187,6 +187,7 @@ add_test(test_tls_write_all test_tls_write_all)
 
 if (NOT WIN32)
     add_executable(test_signal_handler_deadlock test_signal_handler_deadlock.c)
+    target_compile_definitions(test_signal_handler_deadlock PRIVATE RUNTIME)
     target_include_directories(test_signal_handler_deadlock PRIVATE ${CMAKE_SOURCE_DIR})
     # GCC on arm64 turns 64-bit atomics into libgcc calls whose init needs glibc's __getauxval, which a
     # musl-gcc link can't resolve. Inline atomics need nothing from libgcc.
@@ -288,6 +289,11 @@ if (WIN32)
             "PATH=path_list_prepend:${WINDOWS_HOST_TOOLCHAIN_BIN}")
 endif ()
 
+# The tests of features and x are one program, which is started with the name of the test. It contains the compiler
+# once: macOS checks every new program at its first start, one at a time, so a program per test takes minutes.
+set(TEST_CASE_SOURCES "")
+set(TEST_CASE_LIST "")
+
 foreach (TEST_SOURCE ${TEST_SOURCES})
     # 获取不带扩展名的文件名作为测试标识
     get_filename_component(TEST_NAME ${TEST_SOURCE} NAME_WE)
@@ -307,9 +313,9 @@ foreach (TEST_SOURCE ${TEST_SOURCES})
         continue()
     endif ()
 
-    # 生成测试可执行文件 - 只链接静态库，不重复编译源文件
-    add_executable(${TEST_NAME} ${TEST_SOURCE})
-    target_link_libraries(${TEST_NAME} nax_common_test m pthread) # 链接数学计算库
+    list(APPEND TEST_CASE_SOURCES ${TEST_SOURCE})
+    string(APPEND TEST_CASE_LIST "TEST_CASE(${TEST_NAME})\n")
+    set_source_files_properties(${TEST_SOURCE} PROPERTIES COMPILE_DEFINITIONS "TEST_NAME=${TEST_NAME}")
 
     # 查找对应的测试用例文件或目录
     set(CASE_PATH "${CASES_DIR}/${TEST_NAME}")
@@ -352,14 +358,13 @@ foreach (TEST_SOURCE ${TEST_SOURCES})
         set(WORK_DIR ${CASES_DIR})
         set(TESTAR_FILE "${TEST_NAME}.testar")
         set(ENTRY_FILE "${TEST_NAME}.${SUITE_ENTRY_EXT}")
-        target_compile_definitions(${TEST_NAME} PRIVATE TEST_MODE)
     else ()
         set(WORK_DIR ${CASES_DIR})
         set(ENTRY_FILE "${TEST_NAME}.${SUITE_ENTRY_EXT}")
     endif ()
 
     # 添加测试
-    add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME} WORKING_DIRECTORY ${WORK_DIR})
+    add_test(NAME ${TEST_NAME} COMMAND test_features ${TEST_NAME} WORKING_DIRECTORY ${WORK_DIR})
 
     if (TEST_NAME STREQUAL "20250802_02_http")
         # This fixture runs 2,100 concurrent upload requests in its stress case.
@@ -368,11 +373,15 @@ foreach (TEST_SOURCE ${TEST_SOURCES})
         set_property(TEST ${TEST_NAME} PROPERTY TIMEOUT 120)
     endif ()
 
+    # every test writes its program into a dir of its own, so that ctest -j can run them at the same time
+    set(TEST_PROGRAM_DIR "${TEST_OUTPUT_DIR}/${TEST_NAME}")
+    file(MAKE_DIRECTORY "${TEST_PROGRAM_DIR}")
+
     set(FEATURE_TEST_ENVIRONMENT
             "BUILD_OS=$ENV{BUILD_OS}"
             "BUILD_ARCH=$ENV{BUILD_ARCH}"
             "NPKG_PATH=${PACKAGE_BINARY_PATH}"
-            "BUILD_OUTPUT_DIR=${TEST_OUTPUT_DIR}"
+            "BUILD_OUTPUT_DIR=${TEST_PROGRAM_DIR}"
             "ENTRY_FILE=${ENTRY_FILE}"
             "TESTAR_FILE=${TESTAR_FILE}"
             "NAX_ROOT=${PROJECT_SOURCE_DIR}")
@@ -390,6 +399,23 @@ foreach (TEST_SOURCE ${TEST_SOURCES})
 
     message("[test cases] register test ${TEST_NAME} success, work_dir=${WORK_DIR}, entry_file=${ENTRY_FILE}, testar_file=${TESTAR_FILE}")
 endforeach ()
+
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cases.inc" CONTENT "${TEST_CASE_LIST}" @ONLY)
+add_executable(test_features test_features.c ${TEST_CASE_SOURCES})
+target_include_directories(test_features PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(test_features nax_common_test m pthread)
+
+# the tests that listen on the same port do not run at the same time
+function(test_port_lock PORT)
+    foreach (TEST_NAME ${ARGN})
+        if (TEST ${TEST_NAME})
+            set_property(TEST ${TEST_NAME} APPEND PROPERTY RESOURCE_LOCK "port_${PORT}")
+        endif ()
+    endforeach ()
+endfunction()
+test_port_lock(8080 20230730_00_net 20250716_00_tcp 20250802_02_http)
+test_port_lock(8888 20241220_00_http 20250802_02_http)
+test_port_lock(18995 20260804_00_tcp_accept_close 20260806_00_tcp_read_timeout 20260813_00_http_request_write_all)
 
 # ---------------------------------- 通过环境变量启用 runtime main debug 测试 ------------------------------------------
 if (DEFINED ENV{RUNTIME_DEBUG_CASE})
@@ -436,6 +462,7 @@ if (DEFINED ENV{RUNTIME_DEBUG_CASE})
 
     # 2. target_link_libraries 生成最终可执行文件, 依赖上一部生成的 libmain.a
     add_executable(test_runtime_debug test_runtime_debug.c ${RUNTIMES} ${UTILS})
+    target_compile_definitions(test_runtime_debug PRIVATE RUNTIME)
 
 
     #    if (CMAKE_SYSTEM_NAME MATCHES "linux")

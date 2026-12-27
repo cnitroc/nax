@@ -45,7 +45,6 @@ static linked_t *riscv64_lower_imm(closure_t *c, lir_op_t *op, linked_t *symbol_
 
     slice_t *imm_operands = extract_op_operands(op, FLAG(LIR_OPERAND_IMM), 0, false);
     assert(imm_operands);
-    assert(imm_operands->take);
 
     for (int i = 0; i < imm_operands->count; ++i) {
         lir_operand_t *imm_operand = imm_operands->take[i];

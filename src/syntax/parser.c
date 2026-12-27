@@ -1373,7 +1373,6 @@ static bool parser_left_angle_is_type_args(module_t *m, ast_expr_t left) {
 
 
 RET:
-    slice_free(m->intercept_errors);
     m->intercept_errors = NULL;
     m->p_cursor.current = temp;
 #ifdef DEBUG_PARSER
@@ -2014,7 +2013,6 @@ static bool is_call_generics(module_t *m) {
     }
 
 RET:
-    slice_free(m->intercept_errors);
     m->intercept_errors = NULL;
     m->p_cursor.current = temp;
 #ifdef DEBUG_PARSER
@@ -2095,7 +2093,6 @@ static bool is_type_begin_stmt(module_t *m) {
         result = true;
     }
 
-    slice_free(m->intercept_errors);
     m->intercept_errors = NULL;
     m->p_cursor.current = temp;
     return result;
@@ -4713,7 +4710,7 @@ static slice_t *async_args_copy(module_t *m, ast_expr_t expr) {
     for (int i = 0; i < call_expr->args->length; ++i) {
         ast_expr_t *arg_expr = ct_list_value(call_expr->args, i);
 
-        char *unique_name = var_ident_with_index(m, TEMP_VAR_IDENT);
+        char *unique_name = ident_with_count(NULL, TEMP_VAR_IDENT, m->current_source->temp_count++);
         ast_stmt_t *vardef_stmt = stmt_new(m);
         vardef_stmt->assert_type = AST_STMT_VARDEF;
         ast_vardef_stmt_t *vardef = NEW(ast_vardef_stmt_t);

@@ -1198,9 +1198,40 @@ static int ld_parse_blob(ld_context_t *ctx, ld_file_t *file, const uint8_t *byte
                    member_name ? " member " : "", member_name ? member_name : "");
 }
 
+/* The dylibs ld_preload_system has read.  A link takes the ones it asks for by
+   the same path. */
+static ld_dylib_list_t ld_preloaded;
+
+static int ld_take_preloaded(ld_context_t *ctx, const char *path, bool *taken) {
+    for (size_t i = 0; i < ld_preloaded.count; i++) {
+        ld_dylib_input_t *ready = &ld_preloaded.items[i];
+        if (!ready->path || strcmp(ready->path, path) != 0) continue;
+        /* the place of the file among the inputs ranks its symbols */
+        ld_file_t *file = calloc(1, sizeof(*file));
+        if (!file) return ld_fail(ctx, LD_IO_ERROR, "out of memory recording dynamic library '%s'", path);
+        file->path = strdup(path);
+        file->input_priority = ctx->files.count;
+        ld_dylib_input_t *dylib = NULL;
+        if (!file->path || ld_file_push(&ctx->files, file) != LD_OK ||
+            ld_dylib_push(ctx, path, ready->install_name, &dylib) != LD_OK) {
+            return ld_fail(ctx, LD_IO_ERROR, "out of memory recording dynamic library '%s'", path);
+        }
+        size_t input_priority = dylib->input_priority;
+        *dylib = *ready;
+        dylib->input_priority = input_priority;
+        memset(ready, 0, sizeof(*ready));
+        *taken = true;
+        return LD_OK;
+    }
+    return LD_OK;
+}
+
 int ld_parse_input_file(ld_context_t *ctx, const char *path) {
+    bool taken = false;
+    int result = ld_take_preloaded(ctx, path, &taken);
+    if (result != LD_OK || taken) return result;
     ld_file_t *file = NULL;
-    int result = ld_read_file(ctx, path, &file);
+    result = ld_read_file(ctx, path, &file);
     if (result != LD_OK) {
         return result;
     }
@@ -1551,6 +1582,31 @@ static int ld_resolve_implicit_system(ld_context_t *ctx) {
         system_recorded = found;
     }
     return LD_OK;
+}
+
+void ld_preload_system(const char *sysroot) {
+    ld_options_t options;
+    ld_options_init(&options);
+    options.sysroot = sysroot;
+    ld_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.options = &options;
+    if (ld_resolve_implicit_system(&ctx) != LD_OK) return;
+    for (size_t i = 0; i < ctx.dylibs.count; i++) {
+        size_t count = ctx.dylibs.items[i].reexport_count;
+        for (size_t j = 0; j < count; j++) {
+            const char *name = ctx.dylibs.items[i].reexports[j];
+            ld_macho_checked_paths_t checked = {0};
+            char path[PATH_MAX];
+            bool found = false;
+            int result = ld_macho_resolve_reexport_path(&ctx, &ctx.dylibs.items[i], name, path, &found, &checked);
+            ld_macho_checked_paths_deinit(&checked);
+            if (result != LD_OK) return;
+            if (!found || ld_find_dylib_dependency(&ctx, name, path) != SIZE_MAX) continue;
+            if (ld_parse_input_file(&ctx, path) != LD_OK) return;
+        }
+    }
+    ld_preloaded = ctx.dylibs;
 }
 
 static void ld_mark_new_dylibs(ld_context_t *ctx, size_t first, bool weak) {

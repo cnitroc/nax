@@ -18,6 +18,7 @@ static int count_memcpy(char *name, int64_t size) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
 
     // text_from: spec (96 bytes) is written where the result has it (agg_opt copy_into_one moves the address of

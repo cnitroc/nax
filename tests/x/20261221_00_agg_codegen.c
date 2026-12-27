@@ -25,6 +25,7 @@ static int count_ops(char *name, lir_opcode_t code, char *callee) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
 
     // the last case: style_default builds its struct in place once style_init(&s) is inlined, the copies of
