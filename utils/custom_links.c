@@ -47,6 +47,8 @@ uint64_t ct_fndef_size = 0;
 uint8_t *ct_fndef_data = NULL;
 uint64_t ct_fndef_count = 0;
 fndef_t *ct_fndef_list = NULL;
+uint64_t ct_fnframe_offset = 0;
+bool ct_has_fn = true;
 
 // - caller 编译时处理, 所有的 caller 在注册到 caller list 中即可
 uint8_t *ct_caller_data = NULL;

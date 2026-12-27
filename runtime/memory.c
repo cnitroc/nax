@@ -11,9 +11,6 @@ atomic_size_t allocated_bytes = 0; // 当前分配的内存空间
 uint64_t next_gc_bytes = 0; // 下一次 gc 的内存量
 bool gc_barrier; // gc 屏障开启标识
 
-struct sc_map_sv const_str_pool;
-mutex_t const_str_pool_locker;
-
 uint8_t gc_stage; // gc 阶段
 mutex_t gc_stage_locker;
 
@@ -24,7 +21,7 @@ void fndefs_deserialize() {
     // debug
     //    for (int i = 0; i < rt_fndef_count; ++i) {
     //        fndef_t *fn = &rt_fndef_ptr[i];
-    //        TDEBUGF("[fndefs_deserialize] fn base %p, name %s ", (void *) fn->base, STRTABLE(fn->name_offset));
+    //        TDEBUGF("[fndefs_deserialize] fn base %p, name %s ", (void *) FNDEF_BASE(fn), STRTABLE(fn->name_offset));
     //    }
 
     DEBUGF("[fndefs_deserialize] rt_fndef_ptr addr: %p", rt_fndef_ptr);
@@ -67,31 +64,6 @@ void rtypes_deserialize() {
     }
 }
 
-
-void register_const_str_pool() {
-    mutex_init(&const_str_pool_locker, false);
-    sc_map_init_sv(&const_str_pool, 1024, 0);
-    for (int i = 0; i < rt_symdef_count; ++i) {
-        symdef_t s = rt_symdef_ptr[i];
-        rtype_t *rtype = rt_find_rtype(s.hash);
-        if (rtype->kind != TYPE_RAW_STRING) {
-            continue;
-        }
-
-        if (sc_map_get_sv(&const_str_pool, (char *) s.base) != NULL) {
-            continue;
-        }
-
-        n_string_t str = rt_string_new(s.base);
-        n_string_t *pool_copy = malloc(sizeof(n_string_t));
-        if (pool_copy == NULL) {
-            continue;
-        }
-        *pool_copy = str;
-        sc_map_put_sv(&const_str_pool, (char *) s.base, pool_copy);
-        //        TDEBUGF("[register_const_str_pool] str = %p, str %s", str, (char *) s.base);
-    }
-};
 
 // the id of the errset a C fn reports by its display name
 uint32_t rt_find_errset(char *name) {

@@ -16,17 +16,22 @@ typedef struct {
     int64_t hash;
 } symdef_t;
 
+// Every compiled fn has one, for a panic to tell the file and for the gc to know a return address by.
 typedef struct {
-    addr_t base; // text 虚拟地址起点,在 .data.fndef 段中占有 8byte 段空间，通过重定位补齐
+    int32_t base; // from rt_fndef_data to the code, FNDEF_BASE: known to the linker, nothing is left for the start
     uint32_t size; // 这里的 size 是 fn 编译成二进制后占用的空间的大小
-    uint32_t stack_size; // 基于当前函数 frame 占用的栈的大小(主要包括 args 和 locals，不包括 prev rbp 和 return addr)
-    uint32_t line;
-    uint32_t column;
-
     uint32_t name_offset;
     uint32_t relpath_offset; // 文件路径
-    uint32_t gc_bits_offset; // uint64_t gc_bits_size = calc_gc_bits_size(f->stack_size, POINTER_SIZE);
 } fndef_t;
+
+// The frame of the fn with the same index, for the gc and for a backtrace. They are at rt_fnframe_offset in rt_data, and
+// only in a program with .n code, ct_has_fn.
+typedef struct {
+    uint32_t stack_size; // 基于当前函数 frame 占用的栈的大小(主要包括 args 和 locals，不包括 prev rbp 和 return addr)
+    uint32_t gc_bits_offset; // uint64_t gc_bits_size = calc_gc_bits_size(f->stack_size, POINTER_SIZE);
+    uint32_t line;
+    uint32_t column;
+} fnframe_t;
 
 typedef struct {
     uint64_t offset; // 从 fn label 开始计算的 offset (跳过当前 call)
@@ -47,6 +52,7 @@ typedef struct {
 
 #define SYMBOL_FNDEF_COUNT "rt_fndef_count"
 #define SYMBOL_FNDEF_DATA "rt_fndef_data"
+#define SYMBOL_FNFRAME_OFFSET "rt_fnframe_offset"
 
 #define SYMBOL_CALLER_COUNT "rt_caller_count"
 #define SYMBOL_CALLER_DATA "rt_caller_data"
@@ -57,6 +63,7 @@ typedef struct {
 #define SYMBOL_ERRSET_COUNT "rt_errset_count"
 #define SYMBOL_ERRSET_OFFSET "rt_errset_offset"
 #define SYMBOL_MAIN_IS_FN "main_is_fn"
+#define SYMBOL_RUN_MAIN "rt_run_main"
 
 
 extern addr_t rt_fn_main_base;
@@ -78,6 +85,10 @@ extern symdef_t *rt_symdef_ptr;
 extern uint64_t rt_fndef_count;
 extern fndef_t rt_fndef_data;
 extern fndef_t *rt_fndef_ptr;
+extern uint64_t rt_fnframe_offset;
+
+#define FNDEF_BASE(_fn) ((addr_t) &rt_fndef_data + (int64_t) (_fn)->base)
+#define FNDEF_FRAME(_fn) (&((fnframe_t *) RTDATA(rt_fnframe_offset))[(_fn) - &rt_fndef_data])
 
 extern uint64_t rt_caller_count;
 extern caller_t rt_caller_data; // caller_reader_t reads it
@@ -117,6 +128,12 @@ extern uint64_t ct_fndef_size;
 extern uint8_t *ct_fndef_data;
 extern uint64_t ct_fndef_count;
 extern fndef_t *ct_fndef_list;
+extern uint64_t ct_fnframe_offset;
+
+// Whether the program has code from a .n file. Only that code takes memory from the gc, has its frames scanned and
+// reflects, so without any the program carries neither the frames of its fns, nor their names, nor the globals, nor what
+// its types are made of.
+extern bool ct_has_fn;
 
 // - caller
 extern uint8_t *ct_caller_data;
@@ -137,15 +154,8 @@ extern slice_t *ct_rtype_used_early; // hashes in use before their type is regis
 extern slice_t *ct_errset_names; // display names, the errset with id i + 1 at index i
 extern slice_t *ct_errset_msgs; // messages, at the index of the name
 
-// 主要是需要处理 gc_bits 数据
 static inline uint8_t *fndefs_serialize() {
-    // 按 count 进行一次序列化，然后将 gc_bits 按顺序追加
-    uint8_t *data = mallocz(ct_fndef_size);
-
-    // 首先将 fndef 移动到 data 中
-    uint64_t size = ct_fndef_count * sizeof(fndef_t);
-    memmove(data, ct_fndef_list, size);
-    return data;
+    return (uint8_t *) ct_fndef_list;
 }
 
 

@@ -131,6 +131,12 @@ Elf64_Rela *
 elf_put_rel_data(elf_context_t *ctx, section_t *apply_section, uint64_t rel_offset, char *name, uint64_t symbol_type,
                  int64_t addend);
 
+/**
+ * the four bytes at rel_offset become the distance from the start of apply_section's data to the symbol
+ */
+Elf64_Rela *
+elf_put_rel_distance(elf_context_t *ctx, section_t *apply_section, uint64_t rel_offset, char *name, uint64_t symbol_type);
+
 void elf_relocate_symbols(elf_context_t *ctx, section_t *sym_section);
 
 void elf_relocate_sections(elf_context_t *ctx);
@@ -163,16 +169,42 @@ static inline char *package_key_skip(char *ident) {
     return strncmp(ident, "__pkg_", 6) == 0 && strlen(ident) > key && ident[key] == '.' ? ident + key + 1 : ident;
 }
 
+// Whether code of a .n file is among what is compiled, for ct_has_fn.
+static inline bool program_has_fn() {
+    SLICE_FOR(symbol_fn_list) {
+        symbol_t *s = SLICE_VALUE(symbol_fn_list);
+        ast_fndef_t *fn = s->ast_value;
+        closure_t *c = fn->closure;
+        if (c && c->text_count > 0 && !fn->is_x) return true;
+    }
+    return false;
+}
+
 /**
  * 基于 symbol fn 生成基础的 fn list
+ * The symbol SYMBOL_FNDEF_DATA stands at the start of the section the list goes to. COFF puts its relocations itself.
  */
 static inline uint64_t collect_fndef_list(void *ctx) {
     ct_fndef_list = mallocz(symbol_fn_list->count * sizeof(fndef_t));
 
-    uint64_t rel_offset = 0;
-
     uint64_t count = 0;
-    uint64_t size = 0;
+    if (ct_has_fn) ct_fnframe_offset = data_put(NULL, symbol_fn_list->count * sizeof(fnframe_t));
+
+    int64_t mach_start = 0;
+    if (BUILD_OS == OS_DARWIN) {
+        mach_context_t *mach_ctx = ctx;
+        mach_start = mach_put_sym(mach_ctx->symtab_command,
+                                  &(struct nlist_64) {
+                                          .n_type = N_SECT | N_EXT,
+                                          .n_sect = mach_ctx->data_fndef_section->sh_index,
+                                          .n_value = 0, // in section data offset
+                                  },
+                                  SYMBOL_FNDEF_DATA);
+    }
+
+    // a crash on Windows tells the names, everywhere else they are for people who look for a bug in the gc
+    bool with_names = ct_has_fn || BUILD_OS == OS_WINDOWS;
+
     // - 遍历全局符号表中的所有 fn 数据就行了
     SLICE_FOR(symbol_fn_list) {
         symbol_t *s = SLICE_VALUE(symbol_fn_list);
@@ -190,63 +222,61 @@ static inline uint64_t collect_fndef_list(void *ctx) {
 
         c->rt_fndef_index = count;
 
-        fndef_t *f = &ct_fndef_list[count++];
-        size += sizeof(fndef_t);
+        uint64_t rel_offset = count * sizeof(fndef_t) + offsetof(fndef_t, base);
+        fndef_t *f = &ct_fndef_list[count];
 
         assertf(c->stack_offset <= UINT32_MAX && c->text_count <= UINT32_MAX, "fn %s is too large", c->linkident);
-        f->stack_size = c->stack_offset; // native 的时候已经进行了 16byte 对齐了
-        uint64_t gc_bits_size = calc_gc_bits_size(f->stack_size, POINTER_SIZE);
-        bitmap_grow_to(c->stack_gc_bits, gc_bits_size);
-        assert(gc_bits_size <= c->stack_gc_bits->size);
-        f->gc_bits_offset = data_put(c->stack_gc_bits->bits, gc_bits_size);
-        f->name_offset = strtable_put(package_key_skip(c->linkident)); // read by people, in a backtrace
-        f->relpath_offset = strtable_put(c->fndef->rel_path);
-        f->line = c->fndef->line;
-        f->column = c->fndef->column;
-
         f->base = 0; // 等待符号重定位
-        assert(c->text_count > 0);
         f->size = c->text_count; // 至少要等所有等 module 都 assembly 完成才能计算出 text_count
+        f->name_offset = strtable_put(with_names ? package_key_skip(c->linkident) : "");
+        f->relpath_offset = strtable_put(c->fndef->rel_path);
 
-        // 按从 base ~ top 的入栈顺序写入
-        for (int i = 0; i < c->stack_vars->count; ++i) {
-            lir_var_t *var = c->stack_vars->take[i];
-            int64_t stack_slot = var_stack_slot(c, var);
-            assert(stack_slot < 0);
-            stack_slot = var_stack_slot(c, var) * -1;
-
-            log_trace(
-                    "[stack_vars.%s] var ident=%s, type=%s, size=%d, is_ptr=%d, bit_index=%ld, stack_slot=BP-%ld",
-                    c->linkident, var->ident, type_format(var->type), var->type.storage_size,
-                    type_is_pointer_heap(var->type),
-                    (stack_slot / POINTER_SIZE) - 1, stack_slot);
+        if (ct_has_fn) {
+            // stack_offset: native 的时候已经进行了 16byte 对齐了
+            uint64_t gc_bits_size = calc_gc_bits_size(c->stack_offset, POINTER_SIZE);
+            bitmap_grow_to(c->stack_gc_bits, gc_bits_size);
+            assert(gc_bits_size <= c->stack_gc_bits->size);
+            fnframe_t frame = {
+                    .stack_size = c->stack_offset,
+                    .gc_bits_offset = data_put(c->stack_gc_bits->bits, gc_bits_size),
+                    .line = c->fndef->line,
+                    .column = c->fndef->column,
+            };
+            ((fnframe_t *) CTDATA(ct_fnframe_offset))[count] = frame;
         }
 
         if (BUILD_OS == OS_LINUX) {
             elf_context_t *elf_ctx = ctx;
-            elf_put_rel_data(ctx, elf_ctx->data_fndef_section, rel_offset, c->linkident, STT_FUNC, 0);
+            elf_put_rel_distance(ctx, elf_ctx->data_fndef_section, rel_offset, c->linkident, STT_FUNC);
         } else if (BUILD_OS == OS_DARWIN) {
             mach_context_t *mach_ctx = ctx;
-            mach_put_rel_data(ctx, mach_ctx->data_fndef_section, rel_offset, c->linkident, N_UNDF | N_EXT);
+            mach_put_rel_distance(ctx, mach_ctx->data_fndef_section, (int32_t) rel_offset, c->linkident, mach_start);
         }
 
-        rel_offset += sizeof(fndef_t);
+        count++;
     }
 
     ct_fndef_count = count;
-    log_debug("[collect_fndef_list] count=%lu, size_with_bits=%lu", ct_fndef_count, size);
+    log_debug("[collect_fndef_list] count=%lu", ct_fndef_count);
 
-    return size;
+    return count * sizeof(fndef_t);
+}
+
+// Whether the runtime has to know a global: the gc looks into each, and the start puts null into a union nothing is
+// assigned to.
+static inline bool symdef_needed(symbol_t *s) {
+    if (s->is_local) return false;
+    type_kind kind = ((ast_var_decl_t *) s->ast_value)->type.kind;
+    return kind == TYPE_UNION || (ct_has_fn && kind != TYPE_RAW_STRING);
 }
 
 static inline uint64_t collect_symdef_list(void *ctx) {
-    uint64_t size = symbol_var_list->count * sizeof(symdef_t);
-    ct_symdef_list = mallocz(size);
+    ct_symdef_list = mallocz((symbol_var_list->count + 1) * sizeof(symdef_t));
     uint64_t rel_offset = 0;
     uint64_t count = 0;
     SLICE_FOR(symbol_var_list) {
         symbol_t *s = SLICE_VALUE(symbol_var_list);
-        if (s->is_local) {
+        if (!symdef_needed(s)) {
             continue;
         }
 
@@ -254,9 +284,6 @@ static inline uint64_t collect_symdef_list(void *ctx) {
         symdef_t *symdef = &ct_symdef_list[count++];
         symdef->hash = type_hash(var_decl->type);
         symdef->size = var_decl->type.storage_size;
-        if (var_decl->type.kind == TYPE_RAW_STRING) {
-            symdef->size = (int64_t) s->data;
-        }
         symdef->base = 0; // 这里引用了全局符号表段地址
 
         // 注册重定位完成堆 base 的处理
@@ -271,8 +298,8 @@ static inline uint64_t collect_symdef_list(void *ctx) {
         rel_offset += sizeof(symdef_t);
     }
     ct_symdef_count = count;
-    size = ct_symdef_count * sizeof(symdef_t);
-    ct_symdef_list = realloc(ct_symdef_list, size);
+    // SYMBOL_SYMDEF_DATA has to stand in a section, and one of nothing is not written
+    uint64_t size = (count > 0 ? count : 1) * sizeof(symdef_t);
     log_debug("[collect_symdef_list] count=%lu, size=%ld", ct_symdef_count, size);
 
     return size;

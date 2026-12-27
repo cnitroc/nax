@@ -56,6 +56,11 @@
 static slice_t *linker_libs;
 static uint8_t build_main_is_fn = 1;
 
+// what SYMBOL_RUN_MAIN points to
+static char *build_run_main() {
+    return build_main_is_fn ? "rt_run_main_fn" : "rt_run_main_x";
+}
+
 static void ld_diagnostic(void *context, ld_diag_level_t level,
                           const char *message);
 
@@ -133,6 +138,7 @@ static void elf_custom_links() {
     };
     elf_put_sym(ctx->symtab_section, ctx->symtab_hash, &sym, SYMBOL_FNDEF_DATA);
     elf_put_global_symbol(ctx, SYMBOL_FNDEF_COUNT, &ct_fndef_count, QWORD);
+    elf_put_global_symbol(ctx, SYMBOL_FNFRAME_OFFSET, &ct_fnframe_offset, QWORD);
 
     // caller - --------------------------------------------------------------------------
     ct_caller_data = callers_serialize();
@@ -165,6 +171,9 @@ static void elf_custom_links() {
     // errset --------------------------------------------------------------------------
     uint64_t errset_offset = errsets_put();
     uint64_t errset_count = (uint64_t) ct_errset_names->count;
+    uint64_t run_main = 0;
+    uint64_t run_main_offset = elf_put_global_symbol(ctx, SYMBOL_RUN_MAIN, &run_main, QWORD);
+    elf_put_rel_data(ctx, ctx->data_section, run_main_offset, build_run_main(), STT_FUNC, 0);
     elf_put_global_symbol(ctx, SYMBOL_ERRSET_OFFSET, &errset_offset, QWORD);
     elf_put_global_symbol(ctx, SYMBOL_ERRSET_COUNT, &errset_count, QWORD);
 
@@ -235,14 +244,8 @@ static void mach_custom_links() {
     ct_fndef_size = collect_fndef_list(ctx);
     ct_fndef_data = fndefs_serialize();
     mach_put_data(ctx->data_fndef_section, ct_fndef_data, ct_fndef_size);
-
-    mach_put_sym(ctx->symtab_command, &(struct nlist_64) {
-                                              .n_type = N_SECT | N_EXT,
-                                              .n_sect = ctx->data_fndef_section->sh_index,
-                                              .n_value = 0, // in section data offset
-                                      },
-                 SYMBOL_FNDEF_DATA);
     macho_put_global_symbol(ctx, SYMBOL_FNDEF_COUNT, &ct_fndef_count, QWORD);
+    macho_put_global_symbol(ctx, SYMBOL_FNFRAME_OFFSET, &ct_fnframe_offset, QWORD);
 
 
     // caller --------------------------------------------------------------------------
@@ -274,6 +277,9 @@ static void mach_custom_links() {
     // errset --------------------------------------------------------------------------
     uint64_t errset_offset = errsets_put();
     uint64_t errset_count = (uint64_t) ct_errset_names->count;
+    uint64_t run_main = 0;
+    int64_t run_main_offset = macho_put_global_symbol(ctx, SYMBOL_RUN_MAIN, &run_main, QWORD);
+    mach_put_rel_data(ctx, ctx->data_section, (int32_t) run_main_offset, build_run_main(), N_UNDF | N_EXT);
     macho_put_global_symbol(ctx, SYMBOL_ERRSET_OFFSET, &errset_offset, QWORD);
     macho_put_global_symbol(ctx, SYMBOL_ERRSET_COUNT, &errset_count, QWORD);
 
@@ -358,11 +364,13 @@ static uint32_t coff_put_metadata(coff_object_t *object,
     return offset;
 }
 
-static void coff_add_addr64_relocation(coff_object_t *object,
-                                       coff_section_t *section,
-                                       uint32_t offset,
-                                       const char *target,
-                                       uint16_t target_type) {
+static void coff_add_data_relocation(coff_object_t *object,
+                                     coff_section_t *section,
+                                     uint32_t offset,
+                                     const char *target,
+                                     uint16_t target_type,
+                                     uint16_t relocation_type,
+                                     int64_t addend) {
     uint32_t symbol_index = 0U;
     coff_require(object,
                  coff_object_get_or_add_symbol_reference(
@@ -371,7 +379,7 @@ static void coff_add_addr64_relocation(coff_object_t *object,
     coff_require(object,
                  coff_section_add_relocation_with_addend(
                          section, offset, symbol_index,
-                         LD_COFF_REL_AMD64_ADDR64, 0),
+                         relocation_type, addend),
                  target);
 }
 
@@ -389,9 +397,13 @@ static void coff_relocate_fndefs(coff_object_t *object,
                               offsetof(fndef_t, base);
         assertf(relocation <= UINT32_MAX,
                 "COFF fndef relocation offset overflows");
-        coff_add_addr64_relocation(object, section, (uint32_t) relocation,
-                                   closure->linkident,
-                                   COFF_SYMBOL_TYPE_FUNCTION);
+        /* REL32 gives symbol + addend - (place + 4), and the distance is to be
+           the one from the start of the list. */
+        coff_add_data_relocation(object, section, (uint32_t) relocation,
+                                 closure->linkident,
+                                 COFF_SYMBOL_TYPE_FUNCTION,
+                                 LD_COFF_REL_AMD64_REL32,
+                                 (int64_t) (relocation - section_offset) + 4);
         index++;
     }
     assertf(index == ct_fndef_count,
@@ -405,15 +417,16 @@ static void coff_relocate_symdefs(coff_object_t *object,
     uint64_t index = 0U;
     SLICE_FOR(symbol_var_list) {
         symbol_t *symbol = SLICE_VALUE(symbol_var_list);
-        if (symbol->is_local) continue;
+        if (!symdef_needed(symbol)) continue;
         ast_var_decl_t *var_decl = symbol->ast_value;
         uint64_t relocation = (uint64_t) section_offset +
                               index * sizeof(symdef_t) +
                               offsetof(symdef_t, base);
         assertf(relocation <= UINT32_MAX,
                 "COFF symdef relocation offset overflows");
-        coff_add_addr64_relocation(object, section, (uint32_t) relocation,
-                                   var_decl->ident, 0U);
+        coff_add_data_relocation(object, section, (uint32_t) relocation,
+                                 var_decl->ident, 0U,
+                                 LD_COFF_REL_AMD64_ADDR64, 0);
         index++;
     }
     assertf(index == ct_symdef_count,
@@ -457,6 +470,8 @@ static void coff_custom_links() {
     coff_relocate_fndefs(object, fndef, fndef_offset);
     coff_put_metadata(object, globals, SYMBOL_FNDEF_COUNT, &ct_fndef_count,
                       sizeof(ct_fndef_count));
+    coff_put_metadata(object, globals, SYMBOL_FNFRAME_OFFSET, &ct_fnframe_offset,
+                      sizeof(ct_fnframe_offset));
 
     ct_caller_data = callers_serialize();
     coff_put_metadata(object, caller, SYMBOL_CALLER_DATA, ct_caller_data,
@@ -480,6 +495,10 @@ static void coff_custom_links() {
     uint64_t errset_count = (uint64_t) ct_errset_names->count;
     coff_put_metadata(object, globals, SYMBOL_ERRSET_COUNT, &errset_count,
                       sizeof(errset_count));
+    uint64_t run_main = 0;
+    uint32_t run_main_offset = coff_put_metadata(object, globals, SYMBOL_RUN_MAIN, &run_main, sizeof(run_main));
+    coff_add_data_relocation(object, globals, run_main_offset, build_run_main(), COFF_SYMBOL_TYPE_FUNCTION,
+                             LD_COFF_REL_AMD64_ADDR64, 0);
 
     coff_put_metadata(object, ndata, SYMBOL_DATA, ct_data, ct_data_len);
     coff_put_metadata(object, nstrtable, SYMBOL_STRTABLE_DATA,
@@ -1406,13 +1425,12 @@ static void build_assembler(slice_t *modules) {
         assembler_module(m);
     }
 
-    // append custom type
-    ct_register_rtype(type_kind_new(TYPE_RAW_STRING));
+    ct_has_fn = program_has_fn();
 
-    // the gc looks up the type of every global, collect_symdef_list
+    // the runtime looks up the type of every global it is told of, collect_symdef_list
     SLICE_FOR(symbol_var_list) {
         symbol_t *s = SLICE_VALUE(symbol_var_list);
-        if (!s->is_local) type_hash_use(((ast_var_decl_t *) s->ast_value)->type);
+        if (symdef_needed(s)) type_hash_use(((ast_var_decl_t *) s->ast_value)->type);
     }
     ct_rtypes_collect();
 

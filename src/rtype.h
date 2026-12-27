@@ -976,7 +976,7 @@ static inline int64_t rtype_hashes_size(rtype_t *rtype) {
 }
 
 // Once all code is assembled: ct_rtype_list becomes the rtypes in use, and ct_data and the strtable get what they refer
-// to. Until here ct_data holds what every registered rtype refers to and nothing else.
+// to, in a program with .n code: the gc bits are for its gc and the types within for its reflection, ct_has_fn. Until here ct_data holds what every registered rtype refers to and nothing else.
 static inline void ct_rtypes_collect() {
     for (uint64_t i = 0; i < ct_rtype_list->length; ++i) { // the runtime picks these by their kind
         rtype_t *rtype = ct_list_value(ct_rtype_list, i);
@@ -993,6 +993,11 @@ static inline void ct_rtypes_collect() {
     ct_data = NULL;
     for (uint64_t i = 0; i < ct_rtype_used->length; ++i) { // it grows by the types within
         rtype_t rtype = *(rtype_t *) ct_list_value(ct_rtype_used, i);
+        if (!ct_has_fn) {
+            rtype.malloc_gc_bits_offset = -1;
+            rtype.hashes_offset = -1;
+            rtype.ident_offset = 0;
+        }
         if (rtype.ident_offset) rtype.ident_offset = strtable_put((char *) rtype.ident_offset);
         if (rtype.malloc_gc_bits_offset >= 0) {
             rtype.malloc_gc_bits_offset = data_put(registered + rtype.malloc_gc_bits_offset,

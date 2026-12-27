@@ -136,7 +136,7 @@ fndef_t *find_fn(addr_t addr, n_processor_t *p) {
         fn = &rt_fndef_ptr[i];
         assert(fn);
 
-        if (fn->base <= addr && addr < (fn->base + fn->size)) {
+        if (addr - FNDEF_BASE(fn) < fn->size) { // below the base it wraps to a large number
             // put 增加 lock
             sc_map_put_64v(&p->caller_cache, addr, fn);
 
@@ -465,7 +465,7 @@ static void scan_stack(n_processor_t *p, coroutine_t *co) {
         fndef_t *fn = find_fn(v, p);
         DEBUGF("[runtime_gc.scan_stack] traverse i=%zu, stack.ptr=0x%lx, value=0x%lx, fn=%s, fn.size=%ld", temp_i,
                temp_cursor, v,
-               fn ? STRTABLE(fn->name_offset) : "", fn ? fn->stack_size : 0);
+               fn ? STRTABLE(fn->name_offset) : "", fn ? FNDEF_FRAME(fn)->stack_size : 0);
         temp_cursor += POINTER_SIZE;
         temp_i += 1;
     }
@@ -594,9 +594,10 @@ static void scan_stack(n_processor_t *p, coroutine_t *co) {
             continue;
         }
 
+        fnframe_t *frame = FNDEF_FRAME(fn);
         DEBUGF("[runtime_gc.scan_stack] find fn_name=%s by ret_addr=%p, fn->stack_size=%u, bp=%p",
                STRTABLE(fn->name_offset),
-               (void *) ret_addr, fn->stack_size, (void *) share_stack_frame_bp);
+               (void *) ret_addr, frame->stack_size, (void *) share_stack_frame_bp);
 
         addr_t bp_offset = share_stack_frame_bp - sp_value;
         // share_stack_frame_bp 是 fn 对应的帧的值,已经从帧中取了出来, 原来保存再 BP 寄存器中，现在保存再帧中
@@ -612,9 +613,9 @@ static void scan_stack(n_processor_t *p, coroutine_t *co) {
         frame_cursor -= POINTER_SIZE; // -8 之后才能向上取值
 
         // 基于 fn 的 size 计算 ptr_count
-        int64_t ptr_count = fn->stack_size / POINTER_SIZE;
+        int64_t ptr_count = frame->stack_size / POINTER_SIZE;
         for (int i = 0; i < ptr_count; ++i) {
-            bool is_ptr = bitmap_test(RTDATA(fn->gc_bits_offset), i);
+            bool is_ptr = bitmap_test(RTDATA(frame->gc_bits_offset), i);
             DEBUGF("[runtime_gc.scan_stack] fn_name=%s, fn_gc_bits i=%lu/%lu, frame_cursor=%p, is_ptr=%d, may_value=%p",
                    STRTABLE(fn->name_offset), i,
                    ptr_count - 1, (void *) frame_cursor, is_ptr,
@@ -935,17 +936,7 @@ static void scan_pool() {
         }
     }
 
-    // handle n string
     n_processor_t *p = processor_index[0];
-    n_string_t *value;
-    mutex_lock(&const_str_pool_locker);
-    sc_map_foreach_value(&const_str_pool, value) {
-        if (value && span_of((addr_t) value->data)) {
-            rt_linked_fixalloc_push(&p->gc_worklist, value->data);
-        }
-    }
-    mutex_unlock(&const_str_pool_locker);
-
     // signal_handlers is a native map keyed by raw channel pointers, so the
     // normal Nax stack/global scan cannot see channels that remain
     // registered with os.signal. Keep those channels alive until signal.stop
