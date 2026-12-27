@@ -3748,7 +3748,16 @@ static void infer_stmt(module_t *m, ast_stmt_t *stmt) {
             return infer_defer(m, stmt->value);
         }
         case AST_STMT_RET: {
-            return infer_ret(m, stmt->value);
+            infer_ret(m, stmt->value);
+            // `4 -> { match b { ... } }`: the last statement of a case is its value, but a match none of whose cases
+            // gives one is a statement like any other
+            ast_ret_stmt_t *ret = stmt->value;
+            if (ret->expr.assert_type == AST_MATCH && ret->expr.type.kind == TYPE_UNKNOWN) {
+                ret->expr.type = type_kind_new(TYPE_VOID);
+                ret->expr.target_type = type_kind_new(TYPE_VOID);
+                stmt->assert_type = AST_STMT_EXPR_FAKE;
+            }
+            return;
         }
         case AST_STMT_TYPEDEF: {
             return infer_typedef_stmt(m, stmt->value);
