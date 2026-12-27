@@ -970,6 +970,24 @@ static void custom_ld_elf_exe(slice_t *modules, char *use_ld, char *ldflags) {
 }
 
 
+#define XCRUN_SDK_PATH "xcrun --show-sdk-path 2>/dev/null"
+#define XCRUN_SDK_VERSION "xcrun --sdk macosx --show-sdk-version 2>/dev/null"
+
+// the two answers of xcrun the link reads at the end, it works them out while the program is compiled
+static FILE *sdk_path_pipe = NULL;
+static FILE *sdk_version_pipe = NULL;
+
+static void xcrun_start() {
+#ifdef __DARWIN
+    if (BUILD_OS == OS_DARWIN && !sdk_path_pipe) {
+        sdk_path_pipe = popen(XCRUN_SDK_PATH, "r");
+    }
+    if (BUILD_OS == OS_DARWIN && !sdk_version_pipe) {
+        sdk_version_pipe = popen(XCRUN_SDK_VERSION, "r");
+    }
+#endif
+}
+
 /**
  * 查找 macOS 系统的 syslibroot 目录
  * 首先尝试使用 xcrun 命令获取 SDK 路径
@@ -985,7 +1003,8 @@ static char *find_syslibroot() {
     return NULL;
 #else
     // 尝试使用 xcrun 命令获取 SDK 路径
-    FILE *fp = popen("xcrun --show-sdk-path 2>/dev/null", "r");
+    FILE *fp = sdk_path_pipe ? sdk_path_pipe : popen(XCRUN_SDK_PATH, "r");
+    sdk_path_pipe = NULL;
     if (fp) {
         char path[PATH_MAX] = {0};
         char *result = NULL;
@@ -1033,7 +1052,8 @@ static char *get_macos_sdk_version() {
     return NULL;
 #else
     // 尝试使用 xcrun 命令获取 SDK 版本
-    FILE *fp = popen("xcrun --sdk macosx --show-sdk-version 2>/dev/null", "r");
+    FILE *fp = sdk_version_pipe ? sdk_version_pipe : popen(XCRUN_SDK_VERSION, "r");
+    sdk_version_pipe = NULL;
     if (!fp) {
         log_warn("Warning: Failed to run xcrun to get SDK version (popen failed)");
         return NULL;
@@ -1928,6 +1948,10 @@ void build(char *build_entry, bool is_archive) {
 
     // debug
     config_print();
+
+    if (!is_archive) {
+        xcrun_start();
+    }
 
     // 解析 package_conf
     toml_table_t *package_conf = NULL;
