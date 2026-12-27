@@ -19,8 +19,9 @@ typedef struct {
     closure_t *closure;
     module_t *module;
     module_t view; // the copy, closure->module points to it while the pass runs
-    int64_t unnamed_unique_count;
     int first_name; // view.var_unique_count at the start
+    int64_t unnamed_unique_count; // the same two for the names of a module without a name
+    int64_t first_unnamed;
 } closure_task_t;
 
 // a task for each closure of the modules in order, closure->id is its index
@@ -31,7 +32,8 @@ void closure_task_run(closure_task_t *task, void (*fn)(void *ctx, closure_t *c),
 
 /**
  * To be called on one thread for each task in the order the closures have without threads: the first error ends the
- * build. Returns how many names the pass took from the module, which counts on as if it had run in order.
+ * build. Returns how many names the pass took from the module, which counts on as if it had run in order. The next
+ * pass must not make a name this one made.
  */
 int closure_task_finish(closure_task_t *task);
 

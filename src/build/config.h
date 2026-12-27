@@ -39,6 +39,7 @@ extern char USE_LD[1024]; // 自定义链接器
 extern char LDFLAGS[1024]; // 自定义链接器参数
 
 extern bool VERBOSE; // 是否开启 verbose 模式 (--verbose)
+extern bool KEEP_LIR; // the ops of the closures stay after the backend, for a test that looks at them
 
 // test mode (nax test)
 extern bool BUILD_TEST;

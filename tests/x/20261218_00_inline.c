@@ -18,6 +18,7 @@ static bool calls(char *name, char *callee) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
 
     // the shape of the last case: the small fn is inlined, #inline never and recursion stay calls.

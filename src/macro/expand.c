@@ -696,7 +696,10 @@ uint8_t *macro_encode(lir_op_t *op, int64_t label_offset, uint64_t *count) {
     lir_raw_asm_t *raw = op->raw;
     ast_macrodef_t *def = raw->def;
     ast_macro_arm_t *arm = raw->arm;
-    module_t *m = raw->m;
+    // several modules may have inlined the op, their assemblers run at the same time
+    module_t *m = NEW(module_t);
+    *m = *raw->m;
+    m->errors = slice_new();
     slice_t *inputs = op->first->value;
     slice_t *outputs = op->second->value;
 

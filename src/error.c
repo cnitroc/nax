@@ -3,6 +3,7 @@
 #include <stdarg.h>
 
 _Thread_local jmp_buf *error_catch = NULL;
+_Thread_local module_t *error_module = NULL;
 
 jmp_buf test_compiler_jmp_buf = {0};
 int test_has_compiler_error = 0;
@@ -98,6 +99,7 @@ void dump_errors_exit(module_t *m) {
     }
 
     if (error_catch) {
+        error_module = m;
         longjmp(*error_catch, 1);
     }
 

@@ -26,6 +26,7 @@ static int libm_calls(char *name) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
     if (BUILD_ARCH == ARCH_ARM64) {
         assert_true(libm_calls("main.floors") == 0);

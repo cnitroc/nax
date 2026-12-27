@@ -97,7 +97,7 @@ void closure_task_run(closure_task_t *task, void (*fn)(void *ctx, closure_t *c),
     task->view.errors = slice_new();
     task->view.current_closure = c;
     task->view.unnamed_unique_count = &task->unnamed_unique_count;
-    task->unnamed_unique_count = global_var_unique_count;
+    task->unnamed_unique_count = task->first_unnamed = global_var_unique_count;
     task->first_name = task->view.var_unique_count;
     c->module = &task->view;
 
@@ -112,5 +112,6 @@ void closure_task_run(closure_task_t *task, void (*fn)(void *ctx, closure_t *c),
 
 int closure_task_finish(closure_task_t *task) {
     dump_errors_exit(&task->view);
+    global_var_unique_count += task->unnamed_unique_count - task->first_unnamed;
     return task->view.var_unique_count - task->first_name;
 }

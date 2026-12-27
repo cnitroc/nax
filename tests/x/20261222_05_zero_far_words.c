@@ -35,6 +35,7 @@ static int far_zero_stores(char *name) {
 }
 
 int main(void) {
+    KEEP_LIR = true;
     feature_testar_test(NULL);
 
     // make zeroes bytes 8..824 of its result: on arm64 the words from 512 go from a base of their own
