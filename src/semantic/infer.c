@@ -13,8 +13,9 @@
 #include "src/parallel.h"
 
 /**
- * infer works on all fns of the program at a time, on all cores, see infer_modules. A fn reads the types, the symbols
- * and the declared fns the passes before made, and writes its own ast. What is shared beyond that:
+ * infer works on all fns of the program at a time, on all cores, see infer_modules: on their declarations first, then on
+ * their bodies. A fn reads the types, the symbols and the declared fns made before, and writes its own ast. What is
+ * shared beyond that:
  *
  * - What a fn adds to the program as a whole, the rtypes, the symbols of specialized fns and these fns themselves, goes
  *   into the log of its item. When all are done the logs are replayed in the order one thread would have worked in, so
@@ -24,7 +25,7 @@
  * - The typedefs are reduced before the fns, in the order of the program: when two name each other, the result depends
  *   on the one that comes first.
  *
- * pre_infer has one thread and adds everything right away, infer_log is NULL.
+ * The passes before reduce types as well. They have one thread and add everything right away, infer_log is NULL.
  */
 typedef enum {
     INFER_RTYPE, // type_t
@@ -52,10 +53,12 @@ typedef struct infer_item_t {
     ast_vardef_stmt_t *global_var;
     module_t *module; // of global_var
     infer_log_t log;
+    bool again; // it needs something other items work on, so it comes again after them
     module_t *failed; // it holds the error that ended the item, NULL: there was none
 } infer_item_t;
 
 static _Thread_local infer_log_t *infer_log; // where the additions go, NULL: into the program
+static bool infer_declaring; // the fns are being declared, on all cores
 static _Thread_local infer_item_t *infer_item;
 
 static pthread_mutex_t infer_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -67,6 +70,7 @@ static void reduction_at(module_t *m, type_t *t);
 static type_t infer_with_target(module_t *m, ast_expr_t *expr, type_t target_type, bool bind);
 static void infer_captures(module_t *m, ast_fndef_t *fn);
 static void infer_factory(module_t *caller, ast_fndef_t *fn);
+static void infer_declare(ast_fndef_t *fn, linked_t *worklist);
 
 static void infer_lock() {
     if (infer_locked++ == 0) {
@@ -142,9 +146,9 @@ static void infer_add_fn(module_t *m, ast_fndef_t *fn) {
     slice_push(infer_specials, fn);
 }
 
-// the item needs what log has the additions of, NULL: they are in the program already
+// the item needs what log has the additions of
 static void infer_add_log(infer_log_t *log) {
-    if (infer_log && log && !infer_log_has((int64_t) (intptr_t) log)) {
+    if (infer_log && log && !log->replayed && !infer_log_has((int64_t) (intptr_t) log)) {
         infer_log_push(INFER_LOG, log, 0);
     }
 }
@@ -2060,7 +2064,11 @@ static type_t infer_ident(module_t *m, ast_ident *ident) {
         if (fndef->is_generics) {
             INFER_ASSERTF(false, "generics fn `%s` cannot be passed as ident", fndef->fn_name)
         }
-        infer_fn_decl(m, fndef, type_kind_new(TYPE_UNKNOWN));
+        if (fndef->is_local || fndef->generics_args_hash) {
+            infer_fn_decl(m, fndef, type_kind_new(TYPE_UNKNOWN));
+        } else {
+            infer_declare(fndef, m->temp_worklist);
+        }
         infer_factory(m, fndef);
         return fndef->type;
     }
@@ -4363,6 +4371,22 @@ static void reduction_element(module_t *m, type_t *t, struct sc_map_s64 *visited
     }
 }
 
+// An expression that is a part of a type may need any fn and any global var of the program.
+static type_t infer_in_type(module_t *m, ast_expr_t *expr, type_t target_type) {
+    if (infer_declaring) {
+        infer_item->again = true;
+        error_module = NULL;
+        longjmp(*error_catch, 1);
+    }
+
+    int line = m->current_line;
+    int column = m->current_column;
+    type_t type = infer_right_expr(m, expr, target_type);
+    m->current_line = line;
+    m->current_column = column;
+    return type;
+}
+
 static type_t reduction_struct(module_t *m, type_t t, struct sc_map_s64 *visited) {
     INFER_ASSERTF(t.kind == TYPE_STRUCT, "type kind=%s unexpect", type_format(t));
 
@@ -4376,13 +4400,7 @@ static type_t reduction_struct(module_t *m, type_t t, struct sc_map_s64 *visited
         }
 
         if (p->right) {
-            // save line and column
-            int line = m->current_line;
-            int column = m->current_column;
-            type_t right_type = infer_right_expr(m, p->right, p->type);
-            m->current_line = line;
-            m->current_column = column;
-
+            type_t right_type = infer_in_type(m, p->right, p->type);
             if (p->type.kind == TYPE_UNKNOWN) {
                 INFER_ASSERTF(type_confirmed(right_type), "struct property '%s' type not confirmed", p->name);
                 p->type = right_type;
@@ -4671,11 +4689,7 @@ static type_t reduction_enum(module_t *m, type_t t, struct sc_map_s64 *visited) 
         if (prop->value_expr) {
             ast_expr_t *value_expr = prop->value_expr;
             // 对表达式进行推断
-            int line = m->current_line;
-            int column = m->current_column;
-            infer_right_expr(m, value_expr, enum_type->element_type);
-            m->current_line = line;
-            m->current_column = column;
+            infer_in_type(m, value_expr, enum_type->element_type);
 
             INFER_ASSERTF(value_expr->assert_type == AST_EXPR_LITERAL,
                           "enum member '%s' value must be a integer literal", prop->name);
@@ -4955,40 +4969,44 @@ static type_t infer_fn_decl(module_t *m, ast_fndef_t *fndef, type_t target_type)
     fndef->return_type.status = REDUCTION_STATUS_UNDO;
     type_fn->return_type = reduction_type(m, fndef->return_type);
     infer_errable_return(m, type_fn);
-    fndef->is_errable = type_fn->is_errable;
-
-    fndef->return_type = type_fn->return_type;
 
     for (int i = 0; i < fndef->params->length; ++i) {
         ast_var_decl_t *param = ct_list_value(fndef->params, i);
-        param->type = reduction_type(m, param->type);
+        type_t type = reduction_type(m, param->type);
         if (fndef->is_impl && !fndef->is_static && fndef->self_kind != PARAM_SELF_NULL && i == 0) {
-            if (param->type.storage_kind != STORAGE_KIND_PTR) {
+            if (type.storage_kind != STORAGE_KIND_PTR) {
                 // DIR/IND
                 if (fndef->self_kind == PARAM_SELF_REF_T) {
-                    param->type = type_refof(param->type); // TODO cannot refof
+                    type = type_refof(type); // TODO cannot refof
                 } else if (fndef->self_kind == PARAM_SELF_PTR_T) {
-                    param->type = type_ptrof(param->type);
+                    type = type_ptrof(type);
                 } else {
                     // not need  handle
                 }
             } else {
-                if (is_impl_builtin_type(param->type.kind)) {
+                if (is_impl_builtin_type(type.kind)) {
                     INFER_ASSERTF(fndef->self_kind == PARAM_SELF_T,
                                   "heap-allocated builtin type '%s' requires explicit `self` receiver; use `fn %s.method(self)`",
-                                  type_format(param->type), type_format(param->type));
+                                  type_format(type), type_format(type));
                 } else {
                     // not need handle, like ptr/ref/interface...
                     INFER_ASSERTF(fndef->self_kind == PARAM_SELF_REF_T,
                                   "heap-allocated type '%s' requires `&self` receiver; use `fn T.method(&self)`",
-                                  type_format(param->type));
+                                  type_format(type));
                 }
             }
 
             type_fn->self_kind = fndef->self_kind;
         }
 
-        ct_list_push(type_fn->param_types, &param->type);
+        ct_list_push(type_fn->param_types, &type);
+    }
+    // written when all of it is there, a declaration may be left and come again
+    fndef->is_errable = type_fn->is_errable;
+    fndef->return_type = type_fn->return_type;
+    for (int i = 0; i < fndef->params->length; ++i) {
+        ast_var_decl_t *param = ct_list_value(fndef->params, i);
+        param->type = *(type_t *) ct_list_value(type_fn->param_types, i);
     }
 
     type_fn->is_rest = fndef->rest_param;
@@ -5913,34 +5931,24 @@ static void infer_factory(module_t *caller, ast_fndef_t *fn) {
     }
 }
 
-/**
- * 对左右的 fn def 中的 param 进行初步还原，这样 call gen fn 时才能正确的匹配类型
- * @param m
- */
-void pre_infer(module_t *m) {
-    // pref infer global vardef 中可能就会存在 generics gen, 所以需要有 temp_worklist 承受这些函数
-    // 并在稍后的 infer 中进行处理
-    m->temp_worklist = linked_new();
-
-    // - 遍历所有 global fndef 进行处理
-    for (int i = 0; i < m->ast_fndefs->count; ++i) {
-        ast_fndef_t *fndef = m->ast_fndefs->take[i];
-        assert(!fndef->is_local);
-
-        if (fndef->rel_path) {
-            m->rel_path = fndef->rel_path;
+// The declaration of a fn of the source. What it adds to the program comes where it is needed first.
+static void infer_declare(ast_fndef_t *fn, linked_t *worklist) {
+    if (fn->type.status != REDUCTION_STATUS_DONE) {
+        module_t *m = infer_view(fn->module, worklist);
+        if (fn->rel_path) {
+            m->rel_path = fn->rel_path;
         }
-        m->current_line = fndef->line;
-        m->current_column = fndef->column;
+        m->current_line = fn->line;
+        m->current_column = fn->column;
 
-        if (fndef->is_generics) {
-            continue;
+        infer_log_t *log = infer_log;
+        if (log) {
+            infer_log = fn->infer.decl_log = NEW(infer_log_t);
         }
-
-        infer_fn_decl(m, fndef, type_kind_new(TYPE_UNKNOWN));
+        infer_fn_decl(m, fn, type_kind_new(TYPE_UNKNOWN));
+        infer_log = log;
     }
-
-    // - TODO 遍历 all typedefs 进行处理, 包括 reduction + rtype push.
+    infer_add_log(fn->infer.decl_log);
 }
 
 typedef struct {
@@ -5977,6 +5985,60 @@ static void infer_typedefs(slice_t *modules) {
             infer_typedef_t work = {.module = m, .typedef_stmt = typedef_stmt};
             infer_run(NEW(infer_item_t), infer_typedef, &work);
             typedef_stmt->is_unreduced = typedef_stmt->type_expr.status != REDUCTION_STATUS_DONE;
+        }
+    }
+}
+
+static void infer_declare_work(void *arg) {
+    infer_declare(((infer_item_t *) arg)->fn, NULL);
+}
+
+static void infer_declare_run(void *ctx, int i) {
+    infer_item_t *item = ((infer_item_t **) ctx)[i];
+    infer_run(item, infer_declare_work, item);
+}
+
+/**
+ * 对所有 global fn 的 param 和返回值进行还原，这样 call gen fn 时才能正确的匹配类型. 优先处理 builtin module
+ */
+static void infer_declarations(slice_t *modules) {
+    slice_t *items = slice_new();
+    for (int builtin = 1; builtin >= 0; --builtin) {
+        for (int i = modules->count - 1; i >= 0; --i) {
+            module_t *m = modules->take[i];
+            if ((m->type == MODULE_TYPE_BUILTIN) != builtin) {
+                continue;
+            }
+
+            // the passes before may have specialized fns already
+            if (!m->temp_worklist) {
+                m->temp_worklist = linked_new();
+            }
+            for (int j = 0; j < m->ast_fndefs->count; ++j) {
+                ast_fndef_t *fn = m->ast_fndefs->take[j];
+                assert(!fn->is_local);
+                if (fn->is_generics) {
+                    continue;
+                }
+                infer_item_t *item = NEW(infer_item_t);
+                item->fn = fn;
+                slice_push(items, item);
+            }
+        }
+    }
+
+    infer_declaring = true;
+    parallel_for(items->count, infer_declare_run, items->take);
+    infer_declaring = false;
+
+    SLICE_FOR(items) {
+        infer_item_t *item = SLICE_VALUE(items);
+        if (item->again) {
+            infer_run(item, infer_declare_work, item);
+        }
+        infer_replay(&item->log, item->fn->module->temp_worklist);
+        if (item->failed) {
+            dump_errors_exit(item->failed);
         }
     }
 }
@@ -6087,12 +6149,13 @@ static void infer_merge(linked_t *worklist) {
 }
 
 /**
- * 对全局变量做编译期求值与内存布局初始化, 遍历所有 fndef 进行处理, 包含 global 和 local fn
+ * 还原 typedef 和 fn 的声明, 对全局变量做编译期求值与内存布局初始化, 遍历所有 fndef 进行处理, 包含 global 和 local fn
  * module 基于广度 import 进入，倒叙遍历解决依赖问题
  */
 void infer_modules(slice_t *modules) {
     infer_specials = slice_new();
     infer_typedefs(modules);
+    infer_declarations(modules);
 
     slice_t *items = slice_new();
     infer_item_t *globals = infer_global_vars(modules, items);
@@ -6110,9 +6173,14 @@ void infer_modules(slice_t *modules) {
     // the fns that are specialized on the way are next
     while (fns->count > 0 || items->count > 0) {
         SLICE_FOR(fns) {
+            ast_fndef_t *fn = SLICE_VALUE(fns);
+            // a fn that was specialized for a declaration is in a worklist and in infer_specials
+            if (fn->infer.item) {
+                continue;
+            }
             infer_item_t *item = NEW(infer_item_t);
-            item->fn = SLICE_VALUE(fns);
-            item->fn->infer.item = item;
+            item->fn = fn;
+            fn->infer.item = item;
             slice_push(items, item);
         }
         infer_specials = slice_new();

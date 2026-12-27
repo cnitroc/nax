@@ -1658,7 +1658,7 @@ static slice_t *build_modules(toml_table_t *package_conf) {
         module_t *m = modules->take[i];
 
         // analyzer => ast_fndefs(global)
-        // analyzer 前需要将 global symbol 注册完成，否则在 pre_infer 时找不到相关的符号
+        // analyzer 前需要将 global symbol 注册完成，否则在 infer 时找不到相关的符号
         analyzer(m);
     }
 
@@ -1853,24 +1853,6 @@ static void build_compiler(slice_t *modules, bool is_archive) {
     for (int i = modules->count - 1; i >= 0; --i) {
         module_t *m = modules->take[i];
         interface(m);
-    }
-
-    // pre infer pass
-    // 优先处理 builtin_module
-    for (int i = modules->count - 1; i >= 0; --i) {
-        module_t *m = modules->take[i];
-        if (m->type == MODULE_TYPE_BUILTIN) {
-            pre_infer(m);
-        }
-    }
-
-    // module 基于广度 import 进入，倒叙遍历解决依赖问题
-    for (int i = modules->count - 1; i >= 0; --i) {
-        module_t *m = modules->take[i];
-        if (m->type == MODULE_TYPE_BUILTIN) {
-            continue;
-        }
-        pre_infer(m);
     }
 
     infer_modules(modules);

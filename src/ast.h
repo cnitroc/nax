@@ -857,6 +857,7 @@ typedef enum {
 
 // Where infer is with a fn. It works on all fns at a time, see src/semantic/infer.c
 typedef struct {
+    struct infer_log_t *decl_log; // a fn of the source: what reducing its types adds to the program
     struct infer_item_t *item; // infers the body and those of the local fns
     bool returns_fn; // the return type is the fn the body returns, so whoever calls it needs the body inferred
     struct infer_item_t *body_by; // returns_fn: the item inferring the body, NULL when it is done

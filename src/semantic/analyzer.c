@@ -1423,7 +1423,7 @@ static void analyzer_global_fndef(module_t *m, ast_fndef_t *fndef) {
     m->current_line = fndef->line;
     m->current_column = fndef->column;
 
-    // generics fn 需要在 pre_infer 后
+    // generics fn 需要在 infer_declarations 后
     if (fndef->generics_params) {
         fndef->is_generics = true;
     }
