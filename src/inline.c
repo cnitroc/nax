@@ -496,6 +496,7 @@ static lir_operand_t *clone_operand(splice_t *s, lir_operand_t *o) {
             char *ident = map_var_ident(s, o->value);
             v->ident = ident;
             v->old = ident;
+            v->id = 0; // it had the number of the callee's var
             n->pos = o->pos;
             return n;
         }
@@ -530,6 +531,7 @@ static lir_operand_t *clone_operand(splice_t *s, lir_operand_t *o) {
                 lir_var_t *v = lir_operand_copy(operand_new(LIR_OPERAND_VAR, vars->take[i]))->value;
                 v->ident = map_var_ident(s, vars->take[i]);
                 v->old = v->ident;
+                v->id = 0;
                 slice_push(n, v);
             }
             lir_operand_t *r = operand_new(LIR_OPERAND_VARS, n);

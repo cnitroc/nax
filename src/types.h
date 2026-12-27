@@ -335,8 +335,6 @@ typedef struct basic_block_t {
     int incoming_forward_count; // number of forward predecessors
     slice_t *loop_ends; // 仅 loop header 有这个值
 
-    slice_t *use;
-    slice_t *def;
     slice_t *live_out;
     table_t *use_count; // peephole: var->ident -> use count (intptr_t)
     table_t *reads_outside; // peephole: var->ident -> its reads in the other blocks of the fn
@@ -344,8 +342,10 @@ typedef struct basic_block_t {
     // 一个变量如果在当前块被使用，或者再当前块的后继块中被使用，则其属于入口活跃
     slice_t *alloc_live_in; // reg alloc interval build 阶段产生临时 live in，未计算循环产生的 live in 所以是不完整的
     // employer
-    slice_t *domers; // 当前块被哪些基本块管辖
-    struct basic_block_t *imm_domer; // 当前块的直接(最近)支配者
+    struct basic_block_t *imm_domer; // 当前块的直接(最近)支配者, NULL for the entry and a block nothing reaches
+    int rpo; // the place in a reverse postorder walk, from 1, 0 for a block nothing reaches
+    int dom_in; // when a walk of the dominator tree enters the block and when it leaves it
+    int dom_out;
     slice_t *df;
     // employee
     slice_t *imm_domees; // 当前块直接支配了那些块，也就是哪些块已当前块作为最近支配块,其组成了支配者树
@@ -361,6 +361,7 @@ typedef struct basic_block_t {
 typedef struct {
     string ident; // ssa 后的新名称
     string old; // ssa 之前的名称
+    uint32_t id; // the number of ident among the vars of its closure, from 1, 0 until lir_var_id gives it one
 
     flag_t flag;
     type_t type;
@@ -643,11 +644,9 @@ typedef struct closure_t {
     slice_t *var_defs;
     slice_t *blocks; // 根据解析顺序得到, 在 linear scan 时进行了排序
 
-    // ssa
-    slice_t *ssa_globals; // 存活周期 >= 2 个 basic block 的 var, 基于次进行最小限度的放置 phi
-    table_t *ssa_globals_table; // 存活周期 >= 2 个 basic block 的 var
-    table_t *ssa_var_blocks; // linked_t* var def in blocks， 一个 var 可以在多个 block 中进行重新定值
-    table_t *ssa_var_block_exists; // 是否已经添加过，避免 var+block_name 的重复添加
+    // the vars are numbered from 1, the passes keep what they know of a var in an array under its number: lir_var_id
+    table_t *var_ids; // ident -> number, of the vars ssa did not rename
+    uint32_t var_count;
 
     table_t *match_has_ret; // 记录 match 表达式是否有返回值
 

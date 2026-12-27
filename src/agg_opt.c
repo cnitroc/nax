@@ -1164,6 +1164,7 @@ static void rename_ops(ops_t *o, table_t *rename) {
         if (to) {
             v->ident = to->ident;
             v->old = to->old;
+            v->id = to->id;
         }
     }
     slice_free(vars);

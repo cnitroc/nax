@@ -27,10 +27,8 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     c->break_labels = stack_new();
     c->defer_scopes = stack_new();
 
-    c->ssa_globals = slice_new();
-    c->ssa_globals_table = table_new();
-    c->ssa_var_blocks = table_new();
-    c->ssa_var_block_exists = table_new();
+    c->var_ids = table_new();
+    c->var_count = 0;
 
     c->match_has_ret = table_new();
 
@@ -56,6 +54,15 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     c->stack_pins = table_new();
     c->callee_saved = slice_new();
     return c;
+}
+
+uint32_t lir_var_number(closure_t *c, lir_var_t *var) {
+    var->id = (uint32_t) table_count(c->var_ids, var->ident);
+    if (!var->id) {
+        var->id = ++c->var_count;
+        table_set(c->var_ids, var->ident, (void *) (intptr_t) var->id);
+    }
+    return var->id;
 }
 
 lir_operand_t *lir_reg_operand(uint8_t index, type_t t) {

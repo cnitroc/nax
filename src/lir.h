@@ -375,6 +375,13 @@ static inline lir_var_t *lir_var_new(module_t *m, char *ident) {
     return var;
 }
 
+uint32_t lir_var_number(closure_t *c, lir_var_t *var);
+
+// the number of var in c, every operand of the closure that names the same ident has the same
+static inline uint32_t lir_var_id(closure_t *c, lir_var_t *var) {
+    return var->id ? var->id : lir_var_number(c, var);
+}
+
 lir_operand_t *lir_reg_operand(uint8_t index, type_t t);
 
 /**
@@ -438,15 +445,14 @@ static inline lir_operand_t *lir_copy_label_operand(lir_operand_t *l) {
     return lir_label_operand(label->ident, label->is_local);
 }
 
-static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64_t flag) {
-    slice_t *result = slice_new();
+static inline void extract_operands_into(lir_operand_t *operand, uint64_t flag, slice_t *result) {
     if (!operand) {
-        return result;
+        return;
     }
 
     if (flag & FLAG(operand->assert_type)) {
         slice_push(result, operand);
-        return result;
+        return;
     }
 
     if (operand->assert_type == LIR_OPERAND_INDIRECT_ADDR) {
@@ -458,7 +464,7 @@ static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64
         if (addr->index && FLAG(addr->index->assert_type) & flag) {
             slice_push(result, addr->index);
         }
-        return result;
+        return;
     }
 
     if (operand->assert_type == LIR_OPERAND_ARGS) {
@@ -470,9 +476,9 @@ static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64
                    o->assert_type == LIR_OPERAND_IMM ||
                    o->assert_type == LIR_OPERAND_STACK || o->assert_type == LIR_OPERAND_REG ||
                    o->assert_type == LIR_OPERAND_INDIRECT_ADDR);
-            slice_concat_free(result, recursion_extract_operands(o, flag));
+            extract_operands_into(o, flag, result);
         }
-        return result;
+        return;
     }
 
     if (flag & FLAG(LIR_OPERAND_VAR) &&
@@ -492,7 +498,11 @@ static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64
             slice_push(result, operand_new(LIR_OPERAND_REG, reg));
         }
     }
+}
 
+static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64_t flag) {
+    slice_t *result = slice_new();
+    extract_operands_into(operand, flag, result);
     return result;
 }
 
@@ -537,12 +547,37 @@ static inline void lir_operand_vars(lir_operand_t *o, slice_t *out) {
     }
 }
 
-static inline slice_t *extract_all_operands(lir_op_t *op, uint64_t operand_flag) {
-    slice_t *result = recursion_extract_operands(op->output, operand_flag);
-    slice_concat_free(result, recursion_extract_operands(op->first, operand_flag));
-    slice_concat_free(result, recursion_extract_operands(op->second, operand_flag));
-    slice_concat_free(result, recursion_extract_operands(op->addend, operand_flag));
+#define LIR_VAR_ANY (~(flag_t) 0)
 
+/**
+ * The vars op names whose flag has a bit of vr_flag, every var with LIR_VAR_ANY, in the order output, first, second,
+ * addend: into vars, in place of what it holds, so that one slice serves a whole pass
+ */
+static inline void lir_op_vars(lir_op_t *op, flag_t vr_flag, slice_t *vars) {
+    vars->count = 0;
+    lir_operand_vars(op->output, vars);
+    lir_operand_vars(op->first, vars);
+    lir_operand_vars(op->second, vars);
+    lir_operand_vars(op->addend, vars);
+    if (vr_flag == LIR_VAR_ANY) {
+        return;
+    }
+    int count = 0;
+    for (int i = 0; i < vars->count; ++i) {
+        lir_var_t *var = vars->take[i];
+        if (var->flag & vr_flag) {
+            vars->take[count++] = var;
+        }
+    }
+    vars->count = count;
+}
+
+static inline slice_t *extract_all_operands(lir_op_t *op, uint64_t operand_flag) {
+    slice_t *result = slice_new();
+    extract_operands_into(op->output, operand_flag, result);
+    extract_operands_into(op->first, operand_flag, result);
+    extract_operands_into(op->second, operand_flag, result);
+    extract_operands_into(op->addend, operand_flag, result);
     return result;
 }
 
@@ -582,6 +617,7 @@ static inline lir_operand_t *lir_operand_copy(lir_operand_t *operand) {
         lir_var_t *new_var = NEW(lir_var_t);
         new_var->ident = var->ident;
         new_var->old = var->old;
+        new_var->id = var->id;
         new_var->type = var->type;
         new_var->flag = 0; // 即使是同一个 var 在不同的位置承担的 flag 也是不同的
         if (var->flag & FLAG(LIR_FLAG_CONST)) {
@@ -1241,13 +1277,10 @@ static inline basic_block_t *lir_new_block(char *name, uint64_t label_index) {
 
     basic_block->forward_succs = slice_new();
     basic_block->incoming_forward_count = 0;
-    basic_block->use = slice_new();
-    basic_block->def = slice_new();
     basic_block->loop_ends = slice_new();
     basic_block->alloc_live_in = slice_new();
     basic_block->ssa_live_in = slice_new();
     basic_block->live_out = slice_new();
-    basic_block->domers = slice_new();
     basic_block->df = slice_new();
     basic_block->imm_domees = slice_new();
     basic_block->loop.index = -1;
@@ -1262,27 +1295,23 @@ static inline basic_block_t *lir_new_block(char *name, uint64_t label_index) {
     return basic_block;
 }
 
-static inline bool lir_blocks_contains(slice_t *blocks, uint64_t id) {
-    for (int i = 0; i < blocks->count; ++i) {
-        basic_block_t *block = blocks->take[i];
-        if (block->id == id) {
-            return true;
-        }
+// every path to block goes through domer, a block itself included. Every block dominates one that nothing reaches
+static inline bool lir_block_dominates(basic_block_t *domer, basic_block_t *block) {
+    if (!block->rpo) {
+        return true;
     }
-    return false;
+    return domer->rpo && domer->dom_in <= block->dom_in && block->dom_out <= domer->dom_out;
 }
 
-static inline lir_operand_t *lir_new_phi_body(module_t *m, lir_var_t *var, uint8_t count) {
-    lir_operand_t *operand = NEW(lir_operand_t);
-
-    slice_t *phi_body = slice_new();
+// a phi body that takes the var of named from each of count preds
+static inline lir_operand_t *lir_new_phi_body(lir_operand_t *named, int count) {
+    slice_t *phi_body = slice_capacity_new(count + 1);
     for (int i = 0; i < count; ++i) {
-        slice_push(phi_body, lir_var_new(m, var->ident));
+        lir_var_t *var = NEW(lir_var_t);
+        *var = *(lir_var_t *) named->value;
+        slice_push(phi_body, var);
     }
-
-    operand->assert_type = LIR_OPERAND_PHI_BODY;
-    operand->value = phi_body;
-    return operand;
+    return operand_new(LIR_OPERAND_PHI_BODY, phi_body);
 }
 
 static inline bool ast_op_is_cmp(ast_expr_op_t opcode) {
@@ -1709,12 +1738,11 @@ static inline bool lir_op_factor(lir_op_t *op) {
 }
 
 static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, flag_t vr_flag, bool extract_value) {
-    slice_t *temps = extract_all_operands(op, operand_flag);
+    slice_t *results = extract_all_operands(op, operand_flag);
 
-    slice_t *results = slice_new();
-    for (int i = 0; i < temps->count; ++i) {
-        lir_operand_t *operand = temps->take[i];
-        assertf(FLAG(operand->assert_type) & operand_flag, "operand type is not and operand flag");
+    int count = 0;
+    for (int i = 0; i < results->count; ++i) {
+        lir_operand_t *operand = results->take[i];
 
         // 只有 var 或者 reg 现需要进行 vr 校验
         if (operand->assert_type == LIR_OPERAND_VAR) {
@@ -1730,14 +1758,9 @@ static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, fl
             }
         }
 
-        if (extract_value) {
-            slice_push(results, operand->value);
-        } else {
-            slice_push(results, operand);
-        }
+        results->take[count++] = extract_value ? operand->value : operand;
     }
-
-    slice_free(temps); // 释放临时 slice
+    results->count = count;
     return results;
 }
 
@@ -1747,7 +1770,9 @@ static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, fl
  * @return lir_var_t
  */
 static inline slice_t *extract_var_operands(lir_op_t *op, flag_t vr_flag) {
-    return extract_op_operands(op, FLAG(LIR_OPERAND_VAR), vr_flag, true);
+    slice_t *vars = slice_new();
+    lir_op_vars(op, vr_flag, vars);
+    return vars;
 }
 
 static inline slice_t *extract_reg_operands(lir_op_t *op, flag_t vr_flag) {
