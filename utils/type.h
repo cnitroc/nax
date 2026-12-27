@@ -352,6 +352,8 @@ typedef struct type_enum_t type_enum_t;
 
 typedef struct type_fn_t type_fn_t;
 
+typedef struct type_laid_out_t type_laid_out_t;
+
 // 类型的描述信息，无论是否还原，类型都会在这里呈现
 typedef struct type_t {
     char *import_as; // 可能为 null, foo.car 时， foo 就是 module_ident
@@ -394,7 +396,22 @@ typedef struct type_t {
     int64_t storage_size;
     int64_t align;
     list_t *abi_struct; // element is type_t
+    struct type_laid_out_t *laid_out; // the storage fields above are set and the rtype is registered, for this very type
 } type_t;
+
+/**
+ * What a type was when reduction_type laid it out. A copy that has got another name or other contents since differs from
+ * it and is laid out again.
+ */
+struct type_laid_out_t {
+    char *ident;
+    list_t *args;
+    void *value;
+    type_struct_t *env; // of a fn
+    type_ident_kind ident_kind;
+    type_kind kind;
+    bool in_heap;
+};
 
 /**
  * [int]

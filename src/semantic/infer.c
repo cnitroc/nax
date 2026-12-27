@@ -4473,6 +4473,13 @@ type_t reduction_type(module_t *m, type_t t) {
     return t;
 }
 
+static bool type_is_laid_out(type_t *t) {
+    type_laid_out_t *l = t->laid_out;
+    return l && t->status == REDUCTION_STATUS_DONE && l->value == t->value && l->kind == t->kind && l->ident == t->ident &&
+           l->ident_kind == t->ident_kind && l->args == t->args && l->in_heap == t->in_heap &&
+           (t->kind != TYPE_FN || l->env == t->fn->env);
+}
+
 static type_t reduction_type_visited(module_t *m, type_t t, struct sc_map_s64 *visited) {
     assert(t.kind > 0);
 
@@ -4482,6 +4489,10 @@ static type_t reduction_type_visited(module_t *m, type_t t, struct sc_map_s64 *v
     bool in_heap = t.in_heap;
 
     if (t.kind == TYPE_UNKNOWN) {
+        return t;
+    }
+
+    if (type_is_laid_out(&t)) {
         return t;
     }
 
@@ -4591,6 +4602,16 @@ STATUS_DONE:
 
     if (type_can_size(t)) {
         ct_register_rtype(t);
+        t.laid_out = NEW(type_laid_out_t);
+        *t.laid_out = (type_laid_out_t) {
+                .ident = t.ident,
+                .args = t.args,
+                .value = t.value,
+                .env = t.kind == TYPE_FN ? t.fn->env : NULL,
+                .ident_kind = t.ident_kind,
+                .kind = t.kind,
+                .in_heap = t.in_heap,
+        };
     }
 
     return t;
