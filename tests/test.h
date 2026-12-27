@@ -37,6 +37,14 @@ static inline unsigned int nax_test_alarm(unsigned int seconds) {
 
 #define PACKAGE_SYNC_COMMAND " sync -v"
 
+// The tests of features and x are linked into one program (test_features.c), so the main of a test gets a symbol of its
+// own. It stays main for the compiler, which returns 0 at its end.
+#ifdef TEST_NAME
+#define TEST_STRING_(x) #x
+#define TEST_STRING(x) TEST_STRING_(x)
+int main(void) __asm__(TEST_STRING(__USER_LABEL_PREFIX__) "test_main_" TEST_STRING(TEST_NAME));
+#endif
+
 static inline int feature_test_mkdir(const char *path) {
 #ifdef __WINDOWS
     return _mkdir(path);
