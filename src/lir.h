@@ -388,6 +388,20 @@ static inline uint32_t lir_var_id(closure_t *c, lir_var_t *var) {
     return var->id ? var->id : lir_var_number(c, var);
 }
 
+// a walk over the blocks of c that comes to each block once, one at a time
+static inline uint32_t lir_walk_new(closure_t *c) {
+    return ++c->walk_count;
+}
+
+// whether the walk comes to b for the first time
+static inline bool lir_walk_enter(basic_block_t *b, uint32_t walk) {
+    if (b->walk == walk) {
+        return false;
+    }
+    b->walk = walk;
+    return true;
+}
+
 // a pointer a pass keeps for each var of a closure, NULL until it is set
 typedef struct {
     closure_t *c;
@@ -728,12 +742,18 @@ static inline void lir_op_vars(lir_op_t *op, flag_t vr_flag, slice_t *vars) {
     vars->count = count;
 }
 
+// the operands of op of the kinds in operand_flag, into out in place of what it holds
+static inline void lir_op_operands(lir_op_t *op, uint64_t operand_flag, slice_t *out) {
+    out->count = 0;
+    extract_operands_into(op->output, operand_flag, out);
+    extract_operands_into(op->first, operand_flag, out);
+    extract_operands_into(op->second, operand_flag, out);
+    extract_operands_into(op->addend, operand_flag, out);
+}
+
 static inline slice_t *extract_all_operands(lir_op_t *op, uint64_t operand_flag) {
     slice_t *result = slice_new();
-    extract_operands_into(op->output, operand_flag, result);
-    extract_operands_into(op->first, operand_flag, result);
-    extract_operands_into(op->second, operand_flag, result);
-    extract_operands_into(op->addend, operand_flag, result);
+    lir_op_operands(op, operand_flag, result);
     return result;
 }
 
@@ -1865,6 +1885,14 @@ static inline bool lir_op_factor(lir_op_t *op) {
            op->code == LIR_OPCODE_UREM ||
            op->code == LIR_OPCODE_SDIV ||
            op->code == LIR_OPCODE_SREM;
+}
+
+// the operand is a var or a register whose flag has a bit of vr_flag
+static inline bool lir_operand_flagged(lir_operand_t *operand, flag_t vr_flag) {
+    if (operand->assert_type == LIR_OPERAND_VAR) {
+        return ((lir_var_t *) operand->value)->flag & vr_flag;
+    }
+    return operand->assert_type == LIR_OPERAND_REG && ((reg_t *) operand->value)->flag & vr_flag;
 }
 
 static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, flag_t vr_flag, bool extract_value) {

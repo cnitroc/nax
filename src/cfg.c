@@ -6,21 +6,17 @@
 #include "src/error.h"
 
 static void cfg_pruning(closure_t *c) {
-    table_t *exists = table_new();
-    linked_t *q = linked_new();
-
+    uint32_t walk = lir_walk_new(c);
+    slice_t *todo = slice_new();
     basic_block_t *entry = c->blocks->take[0];
-    linked_push(q, entry);
-    table_set(exists, entry->name, entry);
-
-    while (!linked_empty(q)) {
-        basic_block_t *b = linked_pop(q);
-
+    lir_walk_enter(entry, walk);
+    slice_push(todo, entry);
+    while (todo->count > 0) {
+        basic_block_t *b = todo->take[--todo->count];
         for (int i = 0; i < b->succs->count; i++) {
             basic_block_t *succ = b->succs->take[i];
-            if (!table_exist(exists, succ->name)) {
-                table_set(exists, succ->name, succ);
-                linked_push(q, succ);
+            if (lir_walk_enter(succ, walk)) {
+                slice_push(todo, succ);
             }
         }
     }
@@ -30,7 +26,7 @@ static void cfg_pruning(closure_t *c) {
 
     for (int i = 0; i < c->blocks->count; i++) {
         basic_block_t *b = c->blocks->take[i];
-        if (!table_exist(exists, b->name)) {
+        if (b->walk != walk) {
             // b->name 此时是需要删除的 block
             // 从 preds 删除
             for (int j = 0; j < b->preds->count; j++) {
@@ -134,11 +130,7 @@ static inline bool is_match_end_block(char *match_end_ident, basic_block_t *b) {
     return str_equal(b->name, match_end_ident);
 }
 
-static void ret_check(closure_t *c, table_t *handled, basic_block_t *b, char *match_end_ident) {
-    if (handled == NULL) {
-        handled = table_new();
-    }
-
+static void ret_check(closure_t *c, uint32_t walk, basic_block_t *b, char *match_end_ident) {
     // 如果当前 block 是新的 match/catch block, 也就是嵌套 match, 则需要更新 match_end_ident
     if ((strstr(b->name, MATCH_IDENT) || strstr(b->name, CATCH_IDENT)) && !strstr(b->name, LABEL_END_SUFFIX)) {
         // 判断 match 是否需要 ret
@@ -186,12 +178,11 @@ static void ret_check(closure_t *c, table_t *handled, basic_block_t *b, char *ma
         basic_block_t *succ = b->succs->take[i];
 
         // 递归 check (检查是否重复)
-        if (table_exist(handled, succ->name) && !is_match_end_block(match_end_ident, succ)) {
+        if (!lir_walk_enter(succ, walk) && !is_match_end_block(match_end_ident, succ)) {
             continue;
         }
 
-        table_set(handled, succ->name, succ);
-        ret_check(c, handled, succ, match_end_ident);
+        ret_check(c, walk, succ, match_end_ident);
     }
 }
 
@@ -202,20 +193,11 @@ static void ret_check(closure_t *c, table_t *handled, basic_block_t *b, char *ma
  * @param entry
  * @return
  */
-static void return_check(closure_t *c, table_t *handled, basic_block_t *b) {
-    if (c->fndef->return_type.kind == TYPE_VOID) {
-        return;
-    }
-
-    if (handled == NULL) {
-        handled = table_new();
-    }
-    if (table_exist(handled, b->name)) {
+static void return_check(closure_t *c, uint32_t walk, basic_block_t *b) {
+    if (!lir_walk_enter(b, walk)) {
         // 循环节点
         return;
     }
-
-    table_set(handled, b->name, b);
 
     LINKED_FOR(b->operations) {
         lir_op_t *op = LINKED_VALUE();
@@ -233,7 +215,7 @@ static void return_check(closure_t *c, table_t *handled, basic_block_t *b) {
 
     // 当前 block 没有找到 return, 递归寻找 succ
     for (int i = 0; i < b->succs->count; ++i) {
-        return_check(c, handled, b->succs->take[i]);
+        return_check(c, walk, b->succs->take[i]);
     }
 }
 
@@ -488,8 +470,12 @@ void cfg(closure_t *c) {
     c->entry = c->blocks->take[0];
 
     // return 分析
-    return_check(c, NULL, c->entry);
+    if (c->fndef->return_type.kind != TYPE_VOID) {
+        return_check(c, lir_walk_new(c), c->entry);
+    }
 
     // match break check
-    ret_check(c, NULL, c->entry, NULL);
+    if (c->match_has_ret->count > 0) {
+        ret_check(c, lir_walk_new(c), c->entry, NULL);
+    }
 }

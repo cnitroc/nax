@@ -355,6 +355,8 @@ typedef struct basic_block_t {
     int rpo; // the place in a reverse postorder walk, from 1, 0 for a block nothing reaches
     int dom_in; // when a walk of the dominator tree enters the block and when it leaves it
     int dom_out;
+    uint32_t walk; // the last walk that came to the block, see lir_walk_new
+    bool back_edge_to; // ssa_opt: a loop header, a back edge goes to it
     slice_t *df;
     // employee
     slice_t *imm_domees; // 当前块直接支配了那些块，也就是哪些块已当前块作为最近支配块,其组成了支配者树
@@ -664,6 +666,7 @@ typedef struct closure_t {
     // the vars are numbered from 1, the passes keep what they know of a var in an array under its number: lir_var_id
     table_t *var_ids; // ident -> number, of the vars ssa did not rename
     uint32_t var_count;
+    uint32_t walk_count; // lir_walk_new
 
     table_t *match_has_ret; // 记录 match 表达式是否有返回值
 
@@ -673,6 +676,8 @@ typedef struct closure_t {
     interval_t *reg_intervals[UINT8_MAX]; // by alloc_id
     linked_node **op_nodes; // by op id, the first op of its block after the id, see block_insert_mov
     int op_nodes_count;
+    int *label_blocks; // by op id, the index of the block whose label has it, 0 for none: interval_free_until
+    int label_blocks_count;
     int interval_count; // 虚拟寄存器的偏移量 从 40 开始算，在这之前都是物理寄存器
 
     // 定义环境
