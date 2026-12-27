@@ -1373,26 +1373,17 @@ static void config_print() {
 typedef struct {
     module_t **modules;
     char **object_file_names;
-    module_t **failed; // holds the errors that ended the assembler of the module, NULL without one
 } assembler_t;
 
 static void assembler_run(void *ctx, int i) {
     assembler_t *a = ctx;
-    jmp_buf caught;
-    error_catch = &caught;
-    if (setjmp(caught) == 0) {
-        assembler_module(a->modules[i], a->object_file_names[i]);
-    } else {
-        a->failed[i] = error_module;
-    }
-    error_catch = NULL;
+    assembler_module(a->modules[i], a->object_file_names[i]);
 }
 
 static void build_assembler(slice_t *modules) {
     assembler_t a = {
             .modules = mallocz(sizeof(module_t *) * modules->count),
             .object_file_names = mallocz(sizeof(char *) * modules->count),
-            .failed = mallocz(sizeof(module_t *) * modules->count),
     };
     for (int i = 0; i < modules->count; ++i) {
         module_t *m = modules->take[i];
@@ -1445,11 +1436,6 @@ static void build_assembler(slice_t *modules) {
     }
 
     parallel_for(modules->count, assembler_run, &a);
-    for (int i = 0; i < modules->count; ++i) {
-        if (a.failed[i]) {
-            dump_errors_exit(a.failed[i]);
-        }
-    }
     SLICE_FOR(modules) {
         callers_collect(((module_t *) SLICE_VALUE(modules))->closures);
     }

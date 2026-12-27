@@ -20,6 +20,7 @@ typedef struct {
     int n;
     void (*fn)(void *ctx, int i);
     void *ctx;
+    module_t **failed; // by i, the module that holds the error that ended the item
     atomic_int next;
 } parallel_t;
 
@@ -36,13 +37,20 @@ static void *parallel_run(void *arg) {
     parallel_t *p = arg;
     int i;
     while ((i = atomic_fetch_add_explicit(&p->next, 1, memory_order_relaxed)) < p->n) {
-        p->fn(p->ctx, i);
+        jmp_buf caught;
+        error_catch = &caught;
+        if (setjmp(caught) == 0) {
+            p->fn(p->ctx, i);
+        } else {
+            p->failed[i] = error_module;
+        }
+        error_catch = NULL;
     }
     return NULL;
 }
 
 void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx) {
-    parallel_t p = {.n = n, .fn = fn, .ctx = ctx};
+    parallel_t p = {.n = n, .fn = fn, .ctx = ctx, .failed = mallocz(sizeof(module_t *) * (n + 1))};
     atomic_init(&p.next, 0);
 
     int threads = VERBOSE ? 1 : core_count();
@@ -66,6 +74,11 @@ void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx) {
     parallel_run(&p);
     for (int i = 0; i < count; ++i) {
         pthread_join(made[i], NULL);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (p.failed[i]) {
+            dump_errors_exit(p.failed[i]);
+        }
     }
 }
 
@@ -101,12 +114,13 @@ void closure_task_run(closure_task_t *task, void (*fn)(void *ctx, closure_t *c),
     task->first_name = task->view.var_unique_count;
     c->module = &task->view;
 
+    jmp_buf *outer = error_catch;
     jmp_buf caught;
     error_catch = &caught;
     if (setjmp(caught) == 0) {
         fn(ctx, c);
     }
-    error_catch = NULL;
+    error_catch = outer;
     c->module = task->module;
 }
 

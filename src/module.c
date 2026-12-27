@@ -5,6 +5,7 @@
 
 #include "src/error.h"
 #include "src/module_index.h"
+#include "src/parallel.h"
 #include "src/semantic/analyzer.h"
 #include "src/syntax/parser.h"
 #include "src/syntax/scanner.h"
@@ -65,7 +66,6 @@ static source_file_t *module_source_new(module_t *m, char *source_path) {
     sf->path = source_path;
     sf->dir = path_dir(source_path);
     sf->rel_path = module_source_rel(m, source_path);
-    sf->source = file_read(source_path);
     sf->imports = slice_new();
     sf->import_table = table_new();
     sf->selective_import_table = table_new();
@@ -79,6 +79,7 @@ static source_file_t *module_source_new(module_t *m, char *source_path) {
  * scanner + parser, also handling the leading mod declaration
  */
 static void module_source_parse(module_t *m, source_file_t *sf) {
+    sf->source = module_source_read(sf->path);
     module_set_current_source(m, sf);
 
     sf->token_list = scanner(m);
@@ -107,6 +108,59 @@ static void module_source_parse(module_t *m, source_file_t *sf) {
 
     // the mod declaration itself takes no part in declaration collection
     slice_remove(sf->stmt_list, 0);
+}
+
+// what the parser finds in source i goes into a copy of the module
+static void module_parse_run(void *ctx, int i) {
+    module_t *view = (module_t *) ctx + i;
+    view->errors = slice_new();
+    view->macro_table = table_new();
+    view->const_fn_table = table_new();
+    view->macro_calls = slice_new();
+    module_source_parse(view, view->sources->take[i]);
+}
+
+/**
+ * The sources of a module are parsed on all cores, then the macros, const fns and macro calls of each are added to the
+ * module in the order of the sources.
+ */
+static void module_parse(module_t *m) {
+    int count = m->sources->count;
+    module_t *views = mallocz(sizeof(module_t) * count);
+    for (int i = 0; i < count; ++i) {
+        views[i] = *m;
+    }
+    parallel_for(count, module_parse_run, views);
+
+    for (int i = 0; i < count; ++i) {
+        source_file_t *sf = m->sources->take[i];
+        module_t *view = &views[i];
+        module_set_current_source(m, sf);
+        for (int j = 0; j < view->macro_table->capacity; ++j) {
+            table_entry *entry = &view->macro_table->entries[j];
+            ast_macrodef_t *def = entry->value;
+            if (!entry->key) {
+                continue;
+            }
+            if (table_exist(m->macro_table, entry->key)) {
+                dump_errorf(m, CT_STAGE_PARSER, def->line, def->column, "%s '%s' redeclared",
+                            def->is_inst ? "inst" : "macro", entry->key);
+            }
+            table_set(m->macro_table, entry->key, def);
+        }
+        for (int j = 0; j < view->const_fn_table->capacity; ++j) {
+            table_entry *entry = &view->const_fn_table->entries[j];
+            ast_fndef_t *fndef = entry->value;
+            if (!entry->key) {
+                continue;
+            }
+            if (table_exist(m->const_fn_table, entry->key)) {
+                dump_errorf(m, CT_STAGE_PARSER, fndef->line, fndef->column, "const fn '%s' redeclared", entry->key);
+            }
+            table_set(m->const_fn_table, entry->key, fndef);
+        }
+        slice_concat(m->macro_calls, view->macro_calls);
+    }
 }
 
 /**
@@ -316,9 +370,7 @@ module_t *module_build_sources(ast_import_t *import, slice_t *source_paths, modu
     module_set_current_source(m, primary);
 
     // 1. scanner + parser
-    for (int i = 0; i < m->sources->count; ++i) {
-        module_source_parse(m, m->sources->take[i]);
-    }
+    module_parse(m);
 
     // 2. resolve imports, an import only takes effect in the file declaring it
     for (int i = 0; i < m->sources->count; ++i) {

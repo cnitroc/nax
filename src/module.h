@@ -49,10 +49,6 @@ static inline char *label_ident_with_prefix(module_t *m, char *ident) {
     return ident_with_count(m->label_prefix, ident, m->var_unique_count++);
 }
 
-static inline char *var_ident_with_index(module_t *m, char *ident) {
-    return ident_with_count(NULL, ident, global_var_unique_count++);
-}
-
 // the name a variable was written with: pkg.main.b_3 is b
 static inline char *var_display_ident(char *unique) {
     char *dot = strrchr(unique, '.');

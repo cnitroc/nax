@@ -8,7 +8,7 @@
 
 // where an error of this thread ends when the thread works on one of many closures, NULL: it ends the build
 extern _Thread_local jmp_buf *error_catch;
-extern _Thread_local module_t *error_module; // whose errors it was, for dump_errors_exit on the main thread
+extern _Thread_local module_t *error_module; // it holds the errors, for dump_errors_exit on the main thread
 
 extern jmp_buf test_compiler_jmp_buf;
 extern int test_has_compiler_error;

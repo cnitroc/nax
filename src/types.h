@@ -182,6 +182,7 @@ typedef struct {
     slice_t *fn_list; // top-level fndefs in this file, bodies analyzed after declaration collection
 
     struct module_t *module; // the module this file is a part of
+    int temp_count; // the vars the parser made for the arguments of @async
 } source_file_t;
 
 /**

@@ -8,6 +8,7 @@
  * Runs fn(ctx, i) for each i of [0, n), on one thread per core. A thread takes the next i when it is done with one, so
  * the items start in order and end in any. What fn makes must not depend on which thread runs it or on what the other
  * items have done. With --verbose and in a build that dumps the passes it is one thread: the log is read in order.
+ * A compile error ends its item only. When all are done the one of the smallest i is reported and ends the build.
  */
 void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx);
 

@@ -1123,7 +1123,7 @@ static inline ast_fndef_t *ast_fndef_new(module_t *m, int line, int column) {
     fndef->is_pub = false;
     fndef->is_test = false;
     fndef->test_name = NULL;
-    fndef->module = m;
+    fndef->module = m->current_source ? m->current_source->module : m; // m may be the copy a parser thread works on
     fndef->rel_path = m->rel_path;
     fndef->symbol_name = NULL;
     fndef->linkid = NULL;
