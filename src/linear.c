@@ -1413,7 +1413,7 @@ static void linear_vec_assign(module_t *m, ast_assign_stmt_t *stmt) {
     bool barrier = !linear_barrier_free(m) &&
                    (vec_element_type.storage_kind == STORAGE_KIND_PTR || vec_element_type.kind == TYPE_ANYPTR);
     bool direct = !barrier && !linear_need_barrier_rtype(m, vec_element_type) &&
-                  vec_element_type.storage_kind == STORAGE_KIND_DIR;
+                  vec_element_type.storage_kind != STORAGE_KIND_IND;
     lir_operand_t *target = linear_inline_vec_element_addr(m, vec_target, index_target, vec_element_type, NULL,
                                                            direct ? &vec_element_type : NULL);
 
