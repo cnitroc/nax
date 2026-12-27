@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -977,17 +978,6 @@ static void custom_ld_elf_exe(slice_t *modules, char *use_ld, char *ldflags) {
 static FILE *sdk_path_pipe = NULL;
 static FILE *sdk_version_pipe = NULL;
 
-static void xcrun_start() {
-#ifdef __DARWIN
-    if (BUILD_OS == OS_DARWIN && !sdk_path_pipe) {
-        sdk_path_pipe = popen(XCRUN_SDK_PATH, "r");
-    }
-    if (BUILD_OS == OS_DARWIN && !sdk_version_pipe) {
-        sdk_version_pipe = popen(XCRUN_SDK_VERSION, "r");
-    }
-#endif
-}
-
 /**
  * 查找 macOS 系统的 syslibroot 目录
  * 首先尝试使用 xcrun 命令获取 SDK 路径
@@ -1040,6 +1030,42 @@ static char *find_syslibroot() {
     // 如果找不到，返回 NULL
     return NULL;
 #endif
+}
+
+#ifdef __DARWIN
+static pthread_t sdk_thread;
+static bool sdk_thread_started = false;
+
+static void *sdk_run(void *arg) {
+    (void) arg;
+    char *sysroot = find_syslibroot();
+    if (sysroot) {
+        ld_preload_system(sysroot);
+    }
+    return sysroot;
+}
+#endif
+
+// what the link of a darwin target needs of the SDK is asked for and read while the program is compiled
+static void sdk_start() {
+#ifdef __DARWIN
+    if (BUILD_OS == OS_DARWIN && !sdk_thread_started) {
+        sdk_path_pipe = popen(XCRUN_SDK_PATH, "r");
+        sdk_version_pipe = popen(XCRUN_SDK_VERSION, "r");
+        sdk_thread_started = pthread_create(&sdk_thread, NULL, sdk_run, NULL) == 0;
+    }
+#endif
+}
+
+static char *sdk_sysroot() {
+#ifdef __DARWIN
+    void *sysroot;
+    if (sdk_thread_started && pthread_join(sdk_thread, &sysroot) == 0) {
+        sdk_thread_started = false;
+        return sysroot;
+    }
+#endif
+    return find_syslibroot();
 }
 
 // 新增函数：获取 macOS SDK 版本
@@ -1142,7 +1168,7 @@ static void custom_ld_mach_exe(slice_t *modules, const char *use_ld,
     }
 
     // 获取 syslibroot 路径
-    char *syslibroot = find_syslibroot();
+    char *syslibroot = sdk_sysroot();
     char syslibroot_option[PATH_MAX + 32] = "";
     if (syslibroot) {
         snprintf(syslibroot_option, sizeof(syslibroot_option), "-syslibroot %s ", syslibroot);
@@ -1272,7 +1298,7 @@ static void ld_mach_exe(slice_t *modules, char *ldflags) {
     options.diagnostic = ld_diagnostic;
     options.min_os_version = ld_macos_version(11, 0, 0);
 
-    char *sysroot = find_syslibroot();
+    char *sysroot = sdk_sysroot();
     char *sdk_version = get_macos_sdk_version();
     options.sysroot = sysroot;
     char nax_library_path[PATH_MAX];
@@ -1370,21 +1396,33 @@ static void config_print() {
     log_debug("SOURCE_PATH: %s", SOURCE_PATH);
 }
 
+// a module with more instructions than this becomes several objects, as the codegen units of rustc
+#define OBJECT_INSTS_MAX 16384
+
 typedef struct {
-    module_t **modules;
-    char **object_file_names;
+    slice_t *objects; // a copy of the module for each object, with the closures that go into it
+    slice_t *names;
 } assembler_t;
 
 static void assembler_run(void *ctx, int i) {
     assembler_t *a = ctx;
-    assembler_module(a->modules[i], a->object_file_names[i]);
+    assembler_module(a->objects->take[i], a->names->take[i]);
 }
 
-static void build_assembler(slice_t *modules) {
-    assembler_t a = {
-            .modules = mallocz(sizeof(module_t *) * modules->count),
-            .object_file_names = mallocz(sizeof(char *) * modules->count),
-    };
+static void assembler_add_object(assembler_t *a, module_t *m, char *name, int part, slice_t *closures) {
+    module_t *object = COPY_NEW(module_t, m);
+    object->closures = closures;
+    if (part > 0) {
+        object->asm_global_symbols = slice_new(); // the first object has the symbols of the module
+        name = dsprintf("%s.%d", name, part);
+    }
+    slice_push(a->objects, object);
+    slice_push(a->names, name);
+}
+
+// the objects to link, each a module_t with its object_file
+static slice_t *build_assembler(slice_t *modules) {
+    assembler_t a = {.objects = slice_new(), .names = slice_new()};
     for (int i = 0; i < modules->count; ++i) {
         module_t *m = modules->take[i];
 
@@ -1408,6 +1446,10 @@ static void build_assembler(slice_t *modules) {
         // native closure，如果遇到 c_string, 需要在 symtab + data 中注册一条记录，然后在 .text 引用，
         // 所以有了这里的临时 closure var decls, 原则上， var_decl = global var，其和 module 挂钩
 
+        char *name = analyzer_force_unique_ident(m);
+        str_replace_char(name, '/', '.');
+        int parts = 0;
+        int insts = 0;
         slice_t *closures = slice_new();
         for (int j = 0; j < m->closures->count; ++j) {
             closure_t *c = m->closures->take[j];
@@ -1426,24 +1468,27 @@ static void build_assembler(slice_t *modules) {
 
             debug_asm(c);
 
+            if (insts > OBJECT_INSTS_MAX) {
+                assembler_add_object(&a, m, name, parts++, closures);
+                closures = slice_new();
+                insts = 0;
+            }
             slice_push(closures, c);
+            insts += c->asm_operations->count;
         }
-        m->closures = closures;
-
-        a.modules[i] = m;
-        a.object_file_names[i] = analyzer_force_unique_ident(m);
-        str_replace_char(a.object_file_names[i], '/', '.');
+        assembler_add_object(&a, m, name, parts, closures);
     }
 
-    parallel_for(modules->count, assembler_run, &a);
-    SLICE_FOR(modules) {
-        callers_collect(((module_t *) SLICE_VALUE(modules))->closures);
+    parallel_for(a.objects->count, assembler_run, &a);
+    SLICE_FOR(a.objects) {
+        callers_collect(((module_t *) SLICE_VALUE(a.objects))->closures);
     }
 
     // append custom type
     ct_register_rtype(type_kind_new(TYPE_RAW_STRING));
 
     assembler_custom_links();
+    return a.objects;
 }
 
 static slice_t *build_modules(toml_table_t *package_conf) {
@@ -1879,7 +1924,12 @@ static void build_archive(slice_t *modules) {
         assertf(success, "Compiling Windows static library failed: %s",
                 error);
     } else {
-        char *cmd = mallocz(10240 * sizeof(char));
+        size_t cmd_size = strlen(output) + strlen(custom_link_object_path()) + 16;
+        for (int i = 0; i < modules->count; ++i) {
+            module_t *m = modules->take[i];
+            cmd_size += m->object_file ? strlen(m->object_file) + 1 : 0;
+        }
+        char *cmd = mallocz(cmd_size);
         strcpy(cmd, "ar -rcs ");
         strcat(cmd, output);
         for (int i = 0; i < modules->count; ++i) {
@@ -1936,7 +1986,7 @@ void build(char *build_entry, bool is_archive) {
     config_print();
 
     if (!is_archive) {
-        xcrun_start();
+        sdk_start();
     }
 
     // 解析 package_conf
@@ -1952,35 +2002,35 @@ void build(char *build_entry, bool is_archive) {
     build_compiler(modules, is_archive);
 
     // 汇编
-    build_assembler(modules);
+    slice_t *objects = build_assembler(modules);
 
     // if custom ld(macos default use linker ld)
 
     if (is_archive) {
-        build_archive(modules);
+        build_archive(objects);
         cleanup_temp_dir();
         return;
     }
 
     if (strlen(USE_LD) > 0) {
         if (BUILD_OS == OS_LINUX) {
-            custom_ld_elf_exe(modules, USE_LD, LDFLAGS);
+            custom_ld_elf_exe(objects, USE_LD, LDFLAGS);
         } else if (BUILD_OS == OS_DARWIN) {
-            custom_ld_mach_exe(modules, USE_LD, LDFLAGS);
+            custom_ld_mach_exe(objects, USE_LD, LDFLAGS);
         } else {
             assertf(BUILD_OS == OS_WINDOWS,
                     "unsupported external linker target");
-            custom_ld_windows_exe(modules, USE_LD, LDFLAGS);
+            custom_ld_windows_exe(objects, USE_LD, LDFLAGS);
         }
     } else {
         if (BUILD_OS == OS_DARWIN) {
             if (BUILD_ARCH == ARCH_ARM64) {
-                ld_mach_exe(modules, LDFLAGS);
+                ld_mach_exe(objects, LDFLAGS);
             } else {
                 assertf(BUILD_ARCH == ARCH_AMD64,
                         "unsupported Darwin target architecture");
 #ifdef __DARWIN
-                custom_ld_mach_exe(modules, "ld", LDFLAGS);
+                custom_ld_mach_exe(objects, "ld", LDFLAGS);
 #else
                 assertf(false,
                         "Darwin amd64 linking requires an external Mach-O "
@@ -1988,11 +2038,11 @@ void build(char *build_entry, bool is_archive) {
 #endif
             }
         } else if (BUILD_OS == OS_LINUX) {
-            ld_elf_exe(modules, LDFLAGS);
+            ld_elf_exe(objects, LDFLAGS);
         } else {
             assertf(BUILD_OS == OS_WINDOWS,
                     "unsupported internal linker target");
-            ld_windows_exe(modules, LDFLAGS);
+            ld_windows_exe(objects, LDFLAGS);
         }
     }
 
