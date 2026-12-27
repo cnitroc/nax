@@ -434,10 +434,6 @@ typedef struct {
     lir_operand_t *forward; // the arg operand that stands in for the param
 } clone_var_t;
 
-// splice_t.vars, one array for all splices of a thread
-static _Thread_local clone_var_t *clone_vars;
-static _Thread_local uint32_t clone_vars_cap;
-
 typedef struct {
     closure_t *caller;
     closure_t *callee;
@@ -783,12 +779,7 @@ static linked_t *splice_call(closure_t *caller, inode_t *callee_node, lir_op_t *
     snprintf(sp.var_suffix, sizeof(sp.var_suffix), ".i%" PRId64, st->site);
     snprintf(sp.label_suffix, sizeof(sp.label_suffix), ".L%" PRId64, st->site);
     st->site++;
-    if (callee->var_count >= clone_vars_cap) {
-        clone_vars_cap = (callee->var_count + 1) * 2;
-        clone_vars = malloc(clone_vars_cap * sizeof(clone_var_t));
-    }
-    memset(clone_vars, 0, (callee->var_count + 1) * sizeof(clone_var_t));
-    sp.vars = clone_vars;
+    sp.vars = calloc(callee->var_count + 1, sizeof(clone_var_t));
     sp.labels = calloc(info->labels->count + 1, sizeof(char *));
     sp.aggs = calloc(info->aggs + 1, sizeof(stack_agg_t *));
     sp.line = call->line;

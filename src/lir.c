@@ -110,17 +110,16 @@ op_index_t *op_index_new(closure_t *c) {
     return x;
 }
 
-// the var of each name and the place of its op, in the order of the ops: the scratch of op_index_build
-static _Thread_local struct {
-    uint32_t *var;
-    uint32_t *at;
-    uint32_t cap;
-} op_names;
-
 void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool nops) {
     closure_t *c = x->c;
     x->ops = ops;
     slice_t *vars = slice_new();
+    // the var of each name and the place of its op, in the order of the ops
+    struct {
+        uint32_t *var;
+        uint32_t *at;
+        uint32_t cap;
+    } op_names = {0};
     uint32_t names = 0;
     for (int i = 0; i < n; ++i) {
         if (dead && dead[i]) {
@@ -130,10 +129,8 @@ void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool
         bool params = ops[i]->code == LIR_OPCODE_FN_BEGIN;
         if (names + (uint32_t) vars->count > op_names.cap) {
             op_names.cap = (names + vars->count) * 2 + 1024;
-            arena_keep_begin();
             op_names.var = realloc(op_names.var, op_names.cap * sizeof(uint32_t));
             op_names.at = realloc(op_names.at, op_names.cap * sizeof(uint32_t));
-            arena_keep_end();
         }
         for (int k = 0; k < vars->count; ++k) {
             uint32_t id = lir_var_id(c, vars->take[k]);

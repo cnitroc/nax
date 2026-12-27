@@ -510,38 +510,32 @@ static inline void str_replace_char(char *str, char from, char to) {
 }
 
 static inline char *file_read(char *path) {
-#ifdef O_BINARY
-    int fd = open(path, O_RDONLY | O_BINARY);
-#else
-    int fd = open(path, O_RDONLY);
-#endif
-    struct stat info;
-    if (fd < 0 || fstat(fd, &info) != 0) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
         fprintf(stderr, "Could not open file \"%s\".\n", path);
         exit(74);
     }
 
-    size_t size = (size_t) info.st_size;
-    char *buffer = (char *) mallocz(size + 1);
+    fseek(file, 0L, SEEK_END);
+    size_t fileSize = ftell(file);
+    rewind(file);
+
+    char *buffer = (char *) mallocz(fileSize + 1);
     if (buffer == NULL) {
         fprintf(stderr, "Not enough memory to read \"%s\".\n", path);
         exit(74);
     }
 
-    size_t done = 0;
-    while (done < size) {
-        int64_t n = read(fd, buffer + done, size - done);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            fprintf(stderr, "Could not read file \"%s\".\n", path);
-            exit(74);
-        }
-        done += (size_t) n;
+    size_t bytesRead = fread(buffer, sizeof(char), fileSize, file);
+
+    if (bytesRead < fileSize) {
+        fprintf(stderr, "Could not read file \"%s\".\n", path);
+        exit(74);
     }
 
-    close(fd);
+    buffer[bytesRead] = '\0';
+
+    fclose(file);
     return buffer;
 }
 

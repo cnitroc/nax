@@ -560,9 +560,10 @@ static void ssa_add_phi(ssa_t *s) {
     }
 }
 
-// the number of var before the renaming, an op may name one var object twice and rename it at the first
+// the number of var before the renaming
 static inline int ssa_old_id(ssa_t *s, lir_var_t *var) {
-    return var->id < (uint32_t) s->var_count ? (int) var->id : table_count(s->c->var_ids, var->old);
+    assert(var->id < (uint32_t) s->var_count);
+    return (int) var->id;
 }
 
 // var is a use of the version of it that reaches here

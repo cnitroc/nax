@@ -98,22 +98,6 @@ static void infer_log_push(infer_add_kind_t kind, void *value, int64_t hash) {
     log->adds[log->count++] = (infer_add_t) {.kind = kind, .value = value, .hash = hash};
 }
 
-// whether infer_log has the key lately, a fn names the same few types over and over
-static bool infer_log_has(int64_t key) {
-    static _Thread_local struct {
-        int64_t key;
-        infer_log_t *log;
-    } recent[512];
-
-    size_t i = ((uint64_t) key * 0x9e3779b97f4a7c15ULL) >> 55;
-    if (recent[i].log == infer_log && recent[i].key == key) {
-        return true;
-    }
-    recent[i].key = key;
-    recent[i].log = infer_log;
-    return false;
-}
-
 static void infer_add_rtype(type_t t) {
     if (!infer_log) {
         ct_register_rtype(t);
@@ -123,7 +107,7 @@ static void infer_add_rtype(type_t t) {
         return;
     }
     int64_t hash = type_hash(t);
-    if (ct_rtype_find(hash) < 0 && !infer_log_has(hash)) {
+    if (ct_rtype_find(hash) < 0) {
         infer_log_push(INFER_RTYPE, COPY_NEW(type_t, &t), hash);
     }
 }
@@ -148,7 +132,7 @@ static void infer_add_fn(module_t *m, ast_fndef_t *fn) {
 
 // the item needs what log has the additions of
 static void infer_add_log(infer_log_t *log) {
-    if (infer_log && log && !log->replayed && !infer_log_has((int64_t) (intptr_t) log)) {
+    if (infer_log && log && !log->replayed) {
         infer_log_push(INFER_LOG, log, 0);
     }
 }

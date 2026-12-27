@@ -1201,33 +1201,36 @@ static int ld_parse_blob(ld_context_t *ctx, ld_file_t *file, const uint8_t *byte
    the same path. */
 static ld_dylib_list_t ld_preloaded;
 
-static bool ld_take_preloaded(ld_context_t *ctx, const char *path) {
+static int ld_take_preloaded(ld_context_t *ctx, const char *path, bool *taken) {
     for (size_t i = 0; i < ld_preloaded.count; i++) {
         ld_dylib_input_t *ready = &ld_preloaded.items[i];
         if (!ready->path || strcmp(ready->path, path) != 0) continue;
         /* the place of the file among the inputs ranks its symbols */
         ld_file_t *file = calloc(1, sizeof(*file));
-        if (!file) return false;
+        if (!file) return ld_fail(ctx, LD_IO_ERROR, "out of memory recording dynamic library '%s'", path);
         file->path = strdup(path);
         file->input_priority = ctx->files.count;
         ld_dylib_input_t *dylib = NULL;
         if (!file->path || ld_file_push(&ctx->files, file) != LD_OK ||
             ld_dylib_push(ctx, path, ready->install_name, &dylib) != LD_OK) {
-            return false;
+            return ld_fail(ctx, LD_IO_ERROR, "out of memory recording dynamic library '%s'", path);
         }
         size_t input_priority = dylib->input_priority;
         *dylib = *ready;
         dylib->input_priority = input_priority;
         memset(ready, 0, sizeof(*ready));
-        return true;
+        *taken = true;
+        return LD_OK;
     }
-    return false;
+    return LD_OK;
 }
 
 int ld_parse_input_file(ld_context_t *ctx, const char *path) {
-    if (ld_take_preloaded(ctx, path)) return LD_OK;
+    bool taken = false;
+    int result = ld_take_preloaded(ctx, path, &taken);
+    if (result != LD_OK || taken) return result;
     ld_file_t *file = NULL;
-    int result = ld_read_file(ctx, path, &file);
+    result = ld_read_file(ctx, path, &file);
     if (result != LD_OK) {
         return result;
     }

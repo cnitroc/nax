@@ -31,7 +31,6 @@ typedef struct {
     // a var whose storage a `LEA VAR` takes the address of (`&x` of a scalar): a store through the address changes
     // it, a call that has the address may, with no op here defining it again. Every ident of the var.
     bool addressed;
-    uint8_t pin; // 1 it is in stack_pins, 2 it is not, 0 nobody asked yet
 } var_info_t;
 
 /**
@@ -45,15 +44,9 @@ typedef struct {
     bool stale;
 } info_t;
 
-// the array of the last info freed, all zero, for the next one
-static _Thread_local var_info_t *info_spare;
-static _Thread_local uint32_t info_spare_cap;
-
 static void info_grow(info_t *info, uint32_t id) {
     uint32_t cap = info->cap * 2 > id ? info->cap * 2 : id + 64;
-    arena_keep_begin(); // the thread keeps the array, see info_spare
     info->vars = realloc(info->vars, cap * sizeof(var_info_t));
-    arena_keep_end();
     memset(info->vars + info->cap, 0, (cap - info->cap) * sizeof(var_info_t));
     info->cap = cap;
 }
@@ -199,13 +192,8 @@ static void info_clear(info_t *info) {
 static info_t *info_new(closure_t *c) {
     info_t *info = NEW(info_t);
     info->c = c;
-    info->vars = info_spare;
-    info->cap = info_spare_cap;
-    info_spare = NULL;
-    info_spare_cap = 0;
-    if (info->cap <= c->var_count) {
-        info_grow(info, c->var_count);
-    }
+    info->cap = c->var_count + 64;
+    info->vars = calloc(info->cap, sizeof(var_info_t));
     info_gather(info);
     return info;
 }
@@ -218,9 +206,7 @@ static void info_sync(info_t *info) {
 }
 
 static void info_free(info_t *info) {
-    info_clear(info);
-    info_spare = info->vars;
-    info_spare_cap = info->cap;
+    free(info->vars);
     free(info);
 }
 
@@ -259,14 +245,7 @@ static bool same_reg_class(lir_var_t *a, lir_var_t *b) {
 }
 
 static bool pinned(info_t *info, lir_var_t *v) {
-    if (info->c->stack_pins->count == 0) {
-        return false;
-    }
-    var_info_t *vi = info_of(info, v);
-    if (!vi->pin) {
-        vi->pin = table_exist(info->c->stack_pins, v->old) ? 1 : 2;
-    }
-    return vi->pin == 1;
+    return info->c->stack_pins->count > 0 && table_exist(info->c->stack_pins, v->old);
 }
 
 static void rename_to(lir_var_t *v, lir_var_t *to) {
@@ -1796,7 +1775,7 @@ static bool same_var(closure_t *c, lir_operand_t *o, lir_var_t *var) {
 static bool nrvo_candidate(ref_index_t *x, lir_var_t *r) {
     closure_t *c = x->c;
     var_ops_t ops = ref_var_ops(x, r);
-    if (ops.defs != 1 || !ops.def) {
+    if (ops.defs != 1) {
         return false;
     }
     lir_op_t *def = x->ops[ops.def - 1];
@@ -2135,9 +2114,11 @@ static void call_args_by_ref(ref_index_t *x) {
                 // the one def: LEA of a slot nothing else names
                 ref_index_need(x);
                 var_ops_t ops = ref_var_ops(x, var);
-                lir_op_t *lea = ops.def ? x->ops[ops.def - 1] : NULL;
-                if (ops.defs != 1 || !lea || lea->code != LIR_OPCODE_LEA ||
-                    lea->first->assert_type != LIR_OPERAND_STACK) {
+                if (ops.defs != 1) {
+                    continue;
+                }
+                lir_op_t *lea = x->ops[ops.def - 1];
+                if (lea->code != LIR_OPCODE_LEA || lea->first->assert_type != LIR_OPERAND_STACK) {
                     continue;
                 }
                 lir_stack_t *stack = lea->first->value;
@@ -2315,9 +2296,11 @@ static bool call_result_in_place(ref_index_t *x) {
         // T: the call writes it, the copy reads it, nothing else names it
         lir_var_t *d = dst->value;
         var_ops_t d_ops = ref_var_ops(x, d);
-        lir_op_t *lea = d_ops.def ? x->ops[d_ops.def - 1] : NULL;
-        if (ref_names(x, t) != 2 || d_ops.defs != 1 || !lea || lea->code != LIR_OPCODE_LEA || !lea->first ||
-            lea->first->assert_type != LIR_OPERAND_STACK) {
+        if (ref_names(x, t) != 2 || d_ops.defs != 1) {
+            continue;
+        }
+        lir_op_t *lea = x->ops[d_ops.def - 1];
+        if (lea->code != LIR_OPCODE_LEA || lea->first->assert_type != LIR_OPERAND_STACK) {
             continue;
         }
         lir_stack_t *stack = lea->first->value;

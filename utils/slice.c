@@ -3,31 +3,17 @@
 #include "stdlib.h"
 #include <assert.h>
 
-// what an empty slice points at, a read of take[0] finds NULL there
-static void *const slice_empty[8];
-
 slice_t *slice_new() {
     slice_t *s = mallocz(sizeof(slice_t));
     s->count = 0;
-    s->take = (void **) slice_empty;
+    s->take = NULL;
     s->capacity = 0;
     return s;
 }
 
 void slice_grow(slice_t *s) {
-    if (s->capacity == 0) {
-        s->capacity = 8;
-        s->take = mallocz(sizeof(void *) * s->capacity);
-        return;
-    }
-    s->capacity *= 2;
+    s->capacity = s->capacity ? s->capacity * 2 : 8;
     s->take = realloc(s->take, sizeof(void *) * s->capacity);
-}
-
-static void slice_free_take(slice_t *s) {
-    if (s->capacity > 0) {
-        free(s->take);
-    }
 }
 
 slice_t *slice_capacity_new(int capacity) {
@@ -54,7 +40,7 @@ void slice_free(slice_t *s) {
     if (s == NULL) {
         return;
     }
-    slice_free_take(s);
+    free(s->take);
     free(s);
 }
 
@@ -70,7 +56,7 @@ void slice_concat_free(slice_t *dst, slice_t *src) {
     for (int i = 0; i < src->count; ++i) {
         slice_push(dst, src->take[i]);
     }
-    slice_free_take(src);
+    free(src->take);
     free(src);
 }
 

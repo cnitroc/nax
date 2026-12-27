@@ -1374,7 +1374,6 @@ static bool parser_left_angle_is_type_args(module_t *m, ast_expr_t left) {
 
 
 RET:
-    slice_free(m->intercept_errors);
     m->intercept_errors = NULL;
     m->p_cursor.current = temp;
 #ifdef DEBUG_PARSER
@@ -2015,7 +2014,6 @@ static bool is_call_generics(module_t *m) {
     }
 
 RET:
-    slice_free(m->intercept_errors);
     m->intercept_errors = NULL;
     m->p_cursor.current = temp;
 #ifdef DEBUG_PARSER
@@ -2096,7 +2094,6 @@ static bool is_type_begin_stmt(module_t *m) {
         result = true;
     }
 
-    slice_free(m->intercept_errors);
     m->intercept_errors = NULL;
     m->p_cursor.current = temp;
     return result;

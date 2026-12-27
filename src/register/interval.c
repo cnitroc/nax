@@ -1272,9 +1272,7 @@ int interval_find_optimal_split_pos(closure_t *c, interval_t *current, int befor
     // 找到 id 所在的 block
     int i = block_at_position(c, id);
     basic_block_t *b = c->blocks->take[i];
-    if (id > OP(b->last_op)->id) {
-        return id;
-    }
+    assert(id <= OP(b->last_op)->id);
 
     // 如果该 block 不在循环中，直接使用默认 id
     if (b->loop.depth == 0) {

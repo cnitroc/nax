@@ -975,7 +975,6 @@ static void custom_ld_elf_exe(slice_t *modules, char *use_ld, char *ldflags) {
 #define XCRUN_SDK_VERSION "xcrun --sdk macosx --show-sdk-version 2>/dev/null"
 
 // the two answers of xcrun the link reads at the end, it works them out while the program is compiled
-static FILE *sdk_path_pipe = NULL;
 static FILE *sdk_version_pipe = NULL;
 
 /**
@@ -993,8 +992,7 @@ static char *find_syslibroot() {
     return NULL;
 #else
     // 尝试使用 xcrun 命令获取 SDK 路径
-    FILE *fp = sdk_path_pipe ? sdk_path_pipe : popen(XCRUN_SDK_PATH, "r");
-    sdk_path_pipe = NULL;
+    FILE *fp = popen(XCRUN_SDK_PATH, "r");
     if (fp) {
         char path[PATH_MAX] = {0};
         char *result = NULL;
@@ -1034,7 +1032,6 @@ static char *find_syslibroot() {
 
 #ifdef __DARWIN
 static pthread_t sdk_thread;
-static bool sdk_thread_started = false;
 
 static void *sdk_run(void *arg) {
     (void) arg;
@@ -1049,23 +1046,22 @@ static void *sdk_run(void *arg) {
 // what the link of a darwin target needs of the SDK is asked for and read while the program is compiled
 static void sdk_start() {
 #ifdef __DARWIN
-    if (BUILD_OS == OS_DARWIN && !sdk_thread_started) {
-        sdk_path_pipe = popen(XCRUN_SDK_PATH, "r");
+    if (BUILD_OS == OS_DARWIN) {
         sdk_version_pipe = popen(XCRUN_SDK_VERSION, "r");
-        sdk_thread_started = pthread_create(&sdk_thread, NULL, sdk_run, NULL) == 0;
+        int error = pthread_create(&sdk_thread, NULL, sdk_run, NULL);
+        assertf(!error, "cannot start a thread: %s", strerror(error));
     }
 #endif
 }
 
 static char *sdk_sysroot() {
 #ifdef __DARWIN
-    void *sysroot;
-    if (sdk_thread_started && pthread_join(sdk_thread, &sysroot) == 0) {
-        sdk_thread_started = false;
-        return sysroot;
-    }
+    void *sysroot = NULL;
+    pthread_join(sdk_thread, &sysroot);
+    return sysroot;
+#else
+    return NULL;
 #endif
-    return find_syslibroot();
 }
 
 // 新增函数：获取 macOS SDK 版本
@@ -1078,8 +1074,7 @@ static char *get_macos_sdk_version() {
     return NULL;
 #else
     // 尝试使用 xcrun 命令获取 SDK 版本
-    FILE *fp = sdk_version_pipe ? sdk_version_pipe : popen(XCRUN_SDK_VERSION, "r");
-    sdk_version_pipe = NULL;
+    FILE *fp = sdk_version_pipe;
     if (!fp) {
         log_warn("Warning: Failed to run xcrun to get SDK version (popen failed)");
         return NULL;

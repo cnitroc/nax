@@ -1,6 +1,6 @@
 #include "symbol.h"
 
-#include <sched.h>
+#include <pthread.h>
 
 #include "utils/helper.h"
 
@@ -32,7 +32,7 @@ typedef struct {
 // a lock is not in the cache line of another
 typedef struct {
     _Alignas(128) _Atomic(symbol_map_t *) map;
-    atomic_flag lock;
+    pthread_mutex_t lock;
 } symbol_shard_t;
 
 static symbol_shard_t symbol_shards[1 << SYMBOL_SHARD_BITS];
@@ -89,9 +89,7 @@ static bool symbol_map_set(symbol_t *s) {
     uint32_t hash = table_hash(s->ident, len);
 
     symbol_shard_t *shard = symbol_shard(hash);
-    while (atomic_flag_test_and_set_explicit(&shard->lock, memory_order_acquire)) {
-        sched_yield();
-    }
+    pthread_mutex_lock(&shard->lock);
     symbol_map_t *map = atomic_load_explicit(&shard->map, memory_order_relaxed);
     // half full at most, a lookup of a name that is not there goes on to the next free slot
     if ((map->count + 1) * 2 > map->capacity) {
@@ -116,7 +114,7 @@ static bool symbol_map_set(symbol_t *s) {
     } else {
         atomic_store_explicit(&slot->symbol, s, memory_order_release);
     }
-    atomic_flag_clear_explicit(&shard->lock, memory_order_release);
+    pthread_mutex_unlock(&shard->lock);
     return !former;
 }
 
@@ -242,7 +240,7 @@ static void symbol_register_builtin_types() {
 void symbol_init() {
     for (int i = 0; i < 1 << SYMBOL_SHARD_BITS; ++i) {
         atomic_store_explicit(&symbol_shards[i].map, symbol_map_new(64), memory_order_release);
-        atomic_flag_clear_explicit(&symbol_shards[i].lock, memory_order_release);
+        pthread_mutex_init(&symbol_shards[i].lock, NULL);
     }
     symbol_fn_list = slice_new();
     symbol_var_list = slice_new();

@@ -286,11 +286,6 @@ int64_t type_alignof(type_t t) {
     return t.storage_size;
 }
 
-/**
- * ptr 自动机场
- * @param t
- * @return
- */
 type_t type_stored(type_t t) {
     if (t.in_heap && !kind_in_heap(t.kind) && !(t.kind == TYPE_ARR && t.storage_size > TYPE_ARR_STACK_MAX)) {
         t.in_heap = false;
@@ -298,6 +293,11 @@ type_t type_stored(type_t t) {
     return t;
 }
 
+/**
+ * ptr 自动机场
+ * @param t
+ * @return
+ */
 type_t type_refof(type_t t) {
     type_t result = {0};
     result.status = t.status;

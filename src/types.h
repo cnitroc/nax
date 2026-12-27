@@ -313,7 +313,7 @@ struct module_t {
 
 // the module of m, which may be the copy of it a thread works on
 static inline module_t *module_self(module_t *m) {
-    return m->current_source ? m->current_source->module : m;
+    return m->current_source->module;
 }
 
 /**
@@ -645,6 +645,14 @@ typedef struct {
     lir_operand_t *operand; // the LIR_OPERAND_STACK of its slot
 } stack_agg_t;
 
+// a call the runtime can name in a trace, see callers_collect
+typedef struct {
+    uint64_t offset; // from the start of the fn to the end of the call
+    int line;
+    int column;
+    char *target;
+} call_site_t;
+
 /**
  * 1. cfg 需要专门构造一个结尾 basic block 么，用来处理函数返回值等？其一定位于 blocks[count - 1]
  * 形参有一条专门的指令 lir_formal 编译这条指令的时候处理形参即可
@@ -656,14 +664,6 @@ typedef struct {
  * 2. closure_t 可以能定义在文件中的全局函数，也可能是定义在结构体中的局部函数，在类型推导阶段是有能力识别到函数的左值
  * 是一个变量，还是结构体的元素
  */
-// a call the runtime can name in a trace, see callers_collect
-typedef struct {
-    uint64_t offset; // from the start of the fn to the end of the call
-    int line;
-    int column;
-    char *target;
-} call_site_t;
-
 typedef struct closure_t {
     // lir_var*, 寄存器分配将基于该 var 列表进行 interval 的创建
     // 这里的 def 不是变量定义，而是 ssa 中的定值
