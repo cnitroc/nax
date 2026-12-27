@@ -1081,6 +1081,64 @@ static void test_elf_comdat_loser_only_undefined(void) {
     unlink(output_path);
 }
 
+/* The global function of a fixture is `_start`: the same with another name of that length. */
+static void rename_test_elf_start(uint8_t *object, size_t size, const char *name) {
+    static const char start[] = "_start";
+    assert(strlen(name) == sizeof(start) - 1U);
+    for (size_t i = 0; i + sizeof(start) <= size; i++) {
+        if (memcmp(object + i, start, sizeof(start)) == 0) {
+            memcpy(object + i, name, sizeof(start));
+            return;
+        }
+    }
+    assert(false);
+}
+
+/* An archive member is selected for a definition in a COMDAT group that is the one of an object before it. The member
+   loses the group and the definition with it, the next member has to give one. */
+static void test_elf_comdat_member_loses_definition(void) {
+    const uint32_t lost_word = 0x6badc0deU;
+    const uint32_t found_word = 0x600df00dU;
+    size_t entry_size, loser_size, provider_size;
+    uint8_t *entry = make_test_elf_group_object_with_reference(
+            "comdat.shared", ".text.comdat_shared", 0U, false, TEST_ELF_GROUP_VALID, "foobar", &entry_size);
+    uint8_t *loser = make_test_elf_group_object(
+            "comdat.shared", ".text.comdat_shared", lost_word, false, TEST_ELF_GROUP_VALID, &loser_size);
+    rename_test_elf_start(loser, loser_size, "foobar");
+    uint8_t *provider = make_test_elf_object(LD_ELF_EM_AARCH64, false, false, &provider_size);
+    test_elf_write_u32(provider + LD_ELF64_EHDR_SIZE, found_word);
+    rename_test_elf_start(provider, provider_size, "foobar");
+
+    char entry_path[] = "/tmp/nax-ld-comdat-member-entry-XXXXXX";
+    write_fixture(entry_path, entry, entry_size);
+    free(entry);
+
+    size_t archive_capacity = LD_ELF_AR_MAGIC_SIZE + 2U * (LD_ELF_AR_HEADER_SIZE + 1U) + loser_size + provider_size;
+    uint8_t *archive = calloc(1, archive_capacity);
+    assert(archive != NULL);
+    memcpy(archive, LD_ELF_AR_MAGIC, LD_ELF_AR_MAGIC_SIZE);
+    size_t archive_size = LD_ELF_AR_MAGIC_SIZE;
+    test_archive_append(archive, archive_capacity, &archive_size, "loser.o/", loser, loser_size);
+    test_archive_append(archive, archive_capacity, &archive_size, "provider.o/", provider, provider_size);
+    free(loser);
+    free(provider);
+    char archive_path[] = "/tmp/nax-ld-comdat-member-archive-XXXXXX";
+    write_fixture(archive_path, archive, archive_size);
+    free(archive);
+
+    static const char *output_path = "/tmp/nax-ld-comdat-member-output";
+    diagnostic_capture_t capture = {0};
+    const char *inputs[] = {entry_path, archive_path};
+    assert(link_test_elf_inputs(output_path, inputs, 2U, &capture) == LD_OK);
+    assert(capture.count == 0U);
+    assert(test_elf_file_contains_u32(output_path, found_word));
+    assert(!test_elf_file_contains_u32(output_path, lost_word));
+
+    unlink(entry_path);
+    unlink(archive_path);
+    unlink(output_path);
+}
+
 void test_ld_elf_basic(void) {
     test_elf_minimal_link();
     test_elf_executable_stack_note();
@@ -1094,5 +1152,6 @@ void test_ld_elf_basic(void) {
     test_elf_comdat_section_symbol_signature();
     test_elf_comdat_live_winner_undefined();
     test_elf_comdat_loser_only_undefined();
+    test_elf_comdat_member_loses_definition();
     test_elf_malformed_groups();
 }
