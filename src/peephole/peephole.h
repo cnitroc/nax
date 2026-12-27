@@ -5,18 +5,6 @@
 
 // 公共窥孔优化函数
 
-// add delta to the count of key, in place once the table has the key: table_set copies the key on every call
-static inline void peephole_add_count(table_t *counts, char *key, intptr_t delta) {
-    if (counts->count > 0) {
-        table_entry *entry = table_find_entry(counts->entries, counts->capacity, key);
-        if (entry->key) {
-            entry->value = (void *) ((intptr_t) entry->value + delta);
-            return;
-        }
-    }
-    table_set(counts, key, (void *) delta);
-}
-
 // add delta to the count of each var the operand reads, the ones extract_op_operands gives for LIR_FLAG_USE
 static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand, intptr_t delta) {
     if (!operand) {
@@ -26,7 +14,7 @@ static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand
         case LIR_OPERAND_VAR: {
             lir_var_t *var = operand->value;
             if (var->flag & FLAG(LIR_FLAG_USE)) {
-                peephole_add_count(reads, var->ident, delta);
+                table_add(reads, var->ident, delta);
             }
             return;
         }
@@ -50,7 +38,7 @@ static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand
             for (int i = 0; i < vars->count; ++i) {
                 lir_var_t *var = vars->take[i];
                 if (var->flag & FLAG(LIR_FLAG_USE)) {
-                    peephole_add_count(reads, var->ident, delta);
+                    table_add(reads, var->ident, delta);
                 }
             }
             return;

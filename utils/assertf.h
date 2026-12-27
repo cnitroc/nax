@@ -26,24 +26,20 @@ static inline const char *x_bname_dfc95d52(const char *path) {
     return p != NULL ? p + 1 : path;
 }
 
-static inline void x_assertf_c21162d2(int expr, const char *fmt, ...) {
-    if (!expr) {
-        va_list ap;
-        va_start(ap, fmt);
-        (void) vfprintf(stderr, fmt, ap);
-        va_end(ap);
+static inline void x_assertf_c21162d2(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    (void) vfprintf(stderr, fmt, ap);
+    va_end(ap);
 
-        abort();
-    }
+    abort();
 }
 
+// the arguments are evaluated only when the assert fails
 #ifdef NDEBUG
     #define assertf(e, fmt, ...) ((void)0)
 #else
-#define assertf(e, fmt, ...)                                                        \
-    x_assertf_c21162d2(!!(e), "Assert %s(%s)%s failed: " fmt " %s[%s:%d (%s)]%s\n", \
-        COL(RED), #e, COL(RST),                                                     \
-        ##__VA_ARGS__,                                                              \
-        COL(GRAY), x_bname_dfc95d52(__FILE__), __LINE__, __func__, COL(RST))
+#define assertf(e, fmt, ...) \
+    (__builtin_expect(!!(e), 1) ? (void) 0 : x_assertf_c21162d2("Assert %s(%s)%s failed: " fmt " %s[%s:%d (%s)]%s\n", COL(RED), #e, COL(RST), ##__VA_ARGS__, COL(GRAY), x_bname_dfc95d52(__FILE__), __LINE__, __func__, COL(RST)))
 #endif
 #endif

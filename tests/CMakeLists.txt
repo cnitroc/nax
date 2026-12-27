@@ -185,6 +185,7 @@ add_test(test_tls_write_all test_tls_write_all)
 
 if (NOT WIN32)
     add_executable(test_signal_handler_deadlock test_signal_handler_deadlock.c)
+    target_compile_definitions(test_signal_handler_deadlock PRIVATE RUNTIME)
     target_include_directories(test_signal_handler_deadlock PRIVATE ${CMAKE_SOURCE_DIR})
     # GCC on arm64 turns 64-bit atomics into libgcc calls whose init needs glibc's __getauxval, which a
     # musl-gcc link can't resolve. Inline atomics need nothing from libgcc.
@@ -434,6 +435,7 @@ if (DEFINED ENV{RUNTIME_DEBUG_CASE})
 
     # 2. target_link_libraries 生成最终可执行文件, 依赖上一部生成的 libmain.a
     add_executable(test_runtime_debug test_runtime_debug.c ${RUNTIMES} ${UTILS})
+    target_compile_definitions(test_runtime_debug PRIVATE RUNTIME)
 
 
     #    if (CMAKE_SYSTEM_NAME MATCHES "linux")

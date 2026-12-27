@@ -9,6 +9,8 @@
 typedef struct {
     char *key;
     void *value;
+    uint32_t hash; // of key, compared before the strings are
+    uint32_t len; // strlen of key
 } table_entry;
 
 typedef struct {
@@ -39,8 +41,6 @@ bool table_set(table_t *t, string key, void *value);
 
 void table_delete(table_t *t, string key);
 
-table_entry *table_find_entry(table_entry *entries, int capacity, string key);
-
 void table_adjust(table_t *t, int capacity);
 
 // a table of counts: the count of key, 0 when it has none
@@ -48,8 +48,11 @@ static inline int table_count(table_t *t, string key) {
     return (int) (intptr_t) table_get(t, key);
 }
 
+// add delta to the count of key
+void table_add(table_t *t, string key, intptr_t delta);
+
 static inline void table_incr(table_t *t, string key) {
-    table_set(t, key, (void *) (intptr_t) (table_count(t, key) + 1));
+    table_add(t, key, 1);
 }
 
 #endif //NAX_SRC_LIB_TABLE_H_

@@ -84,6 +84,19 @@
 #include "errno.h"
 #include "log.h"
 
+#ifndef RUNTIME
+// the compiler: every allocation comes from the arena, see arena.h
+#include "arena.h"
+#define malloc(size) arena_alloc(size)
+#define calloc(count, size) arena_calloc(count, size)
+#define realloc(ptr, size) arena_realloc(ptr, size)
+#define free(ptr) ((void) (ptr))
+#undef strdup
+#define strdup(str) arena_strdup(str)
+#undef strndup
+#define strndup(str, max) arena_strndup(str, max)
+#endif
+
 #ifdef __WINDOWS
 // MinGW declares the non-standard three-argument CRT itoa. Keep Nax's
 // allocation-returning helper source-compatible under a distinct C symbol.
@@ -195,6 +208,11 @@ static inline void *reallocator(void *ptr, uint64_t size) {
 static inline void *mallocz(uint64_t size) {
     assert(size > 0);
 
+#ifndef RUNTIME
+    void *ptr = arena_alloc(size); // zeroed
+    assertf(ptr != NULL, "memory full");
+    return ptr;
+#else
     void *ptr;
     ptr = reallocator(NULL, size);
     assertf(ptr != NULL, "memory full");
@@ -202,6 +220,7 @@ static inline void *mallocz(uint64_t size) {
         memset(ptr, 0, size);
     }
     return ptr;
+#endif
 }
 
 #define CONTAINER_OF(ptr, type, member) \
