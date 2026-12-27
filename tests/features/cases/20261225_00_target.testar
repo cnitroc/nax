@@ -246,6 +246,72 @@ pub asm val(): i64 {
 --- output.txt
 7
 
+=== test_file_target_locks_expanded_asm
+--- package.toml
+name = "archmacro"
+version = "1.0.0"
+type = "bin"
+
+--- main.n
+import archmacro.hw
+
+fn main() {
+    println(hw.val())
+}
+
+--- hw/hw.x
+mod hw
+
+--- hw/arm64.x
+#!target arm64
+mod hw
+
+import arch.arm64
+
+macro make_val(ident name, expr n) -> quote {
+    pub asm $name(): i64 {
+        arm64.X9 = $n
+        i64 r = arm64.X9
+        RET r
+    }
+}
+
+@make_val(val, 9)
+
+--- hw/amd64.x
+#!target amd64
+mod hw
+
+import arch.amd64
+
+macro make_val(ident name, expr n) -> quote {
+    pub asm $name(): i64 {
+        amd64.R10 = $n
+        i64 r = amd64.R10
+        RET r
+    }
+}
+
+@make_val(val, 9)
+
+--- hw/riscv64.x
+#!target riscv64
+mod hw
+
+import arch.riscv64
+
+macro make_val(ident name, expr n) -> quote {
+    pub asm $name(): i64 {
+        riscv64.T0 = $n
+        i64 r = riscv64.T0
+        RET r
+    }
+}
+
+@make_val(val, 9)
+--- output.txt
+9
+
 === test_n_target_mod_rejected
 --- package.toml
 name = "targetmod"

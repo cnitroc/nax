@@ -212,10 +212,6 @@ static bool header_skip_inline_ws(const char **p, const char *end, int *line, in
 
         break;
     }
-    if (!source_table) {
-        source_table = table_new();
-    }
-    table_set(source_table, source_path, source);
 
     return true;
 }
@@ -287,6 +283,10 @@ static void module_source_read_header(char *source_path, char *diag_path, char *
     if (!source) {
         return;
     }
+    if (!source_table) {
+        source_table = table_new();
+    }
+    table_set(source_table, source_path, source);
 
     const char *p = source;
     const char *src_end = source + strlen(source);
