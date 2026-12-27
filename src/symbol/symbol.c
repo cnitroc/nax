@@ -36,12 +36,14 @@ static symbol_map_t *symbol_map_new(uint32_t capacity) {
     return map;
 }
 
-// the slot of key, or the free one where it belongs
-static symbol_slot_t *symbol_slot(symbol_map_t *map, const char *key, uint32_t hash, uint32_t len) {
+// The slot of key with its symbol, or the free one where it belongs and NULL. A reader has to take the symbol from here:
+// by the time it looked into a free slot again, another key could be in it.
+static symbol_slot_t *symbol_slot(symbol_map_t *map, const char *key, uint32_t hash, uint32_t len, symbol_t **symbol) {
     uint32_t mask = map->capacity - 1;
     for (uint32_t i = hash & mask;; i = (i + 1) & mask) {
         symbol_slot_t *slot = &map->slots[i];
-        if (!atomic_load_explicit(&slot->symbol, memory_order_acquire)) {
+        *symbol = atomic_load_explicit(&slot->symbol, memory_order_acquire);
+        if (!*symbol) {
             return slot;
         }
         if (slot->hash == hash && slot->len == len && memcmp(slot->key, key, len) == 0) {
@@ -53,8 +55,9 @@ static symbol_slot_t *symbol_slot(symbol_map_t *map, const char *key, uint32_t h
 static symbol_t *symbol_map_get(const char *ident) {
     size_t len = strlen(ident);
     symbol_map_t *map = atomic_load_explicit(&symbol_map, memory_order_acquire);
-    symbol_slot_t *slot = symbol_slot(map, ident, table_hash(ident, len), (uint32_t) len);
-    return atomic_load_explicit(&slot->symbol, memory_order_acquire);
+    symbol_t *symbol;
+    symbol_slot(map, ident, table_hash(ident, len), (uint32_t) len, &symbol);
+    return symbol;
 }
 
 static void symbol_slot_fill(symbol_map_t *map, symbol_slot_t *slot, const char *key, uint32_t hash, uint32_t len,
@@ -75,13 +78,15 @@ static bool symbol_map_set(symbol_t *s) {
         sched_yield();
     }
     symbol_map_t *map = atomic_load_explicit(&symbol_map, memory_order_relaxed);
-    if ((map->count + 1) * 4 > map->capacity * 3) {
+    // half full at most, a lookup of a name that is not there goes on to the next free slot
+    if ((map->count + 1) * 2 > map->capacity) {
         symbol_map_t *larger = symbol_map_new(map->capacity * 2);
         for (uint32_t i = 0; i < map->capacity; ++i) {
             symbol_slot_t *old = &map->slots[i];
             symbol_t *symbol = atomic_load_explicit(&old->symbol, memory_order_relaxed);
             if (symbol) {
-                symbol_slot_t *slot = symbol_slot(larger, old->key, old->hash, old->len);
+                symbol_t *none;
+                symbol_slot_t *slot = symbol_slot(larger, old->key, old->hash, old->len, &none);
                 symbol_slot_fill(larger, slot, old->key, old->hash, old->len, symbol);
             }
         }
@@ -89,15 +94,15 @@ static bool symbol_map_set(symbol_t *s) {
         map = larger;
     }
 
-    symbol_slot_t *slot = symbol_slot(map, s->ident, hash, (uint32_t) len);
-    bool is_new = !atomic_load_explicit(&slot->symbol, memory_order_relaxed);
-    if (is_new) {
+    symbol_t *former;
+    symbol_slot_t *slot = symbol_slot(map, s->ident, hash, (uint32_t) len, &former);
+    if (!former) {
         symbol_slot_fill(map, slot, s->ident, hash, (uint32_t) len, s);
     } else {
         atomic_store_explicit(&slot->symbol, s, memory_order_release);
     }
     atomic_flag_clear_explicit(&symbol_lock, memory_order_release);
-    return is_new;
+    return !former;
 }
 
 static ast_typedef_stmt_t *builtin_typedef_base(char *ident) {
