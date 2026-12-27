@@ -7,6 +7,9 @@
 #include <unistd.h>
 #endif
 
+#include "src/build/config.h"
+#include "src/error.h"
+#include "src/module.h"
 #include "utils/helper.h"
 
 #define PARALLEL_MAX_THREADS 64
@@ -38,13 +41,14 @@ static void *parallel_run(void *arg) {
     return NULL;
 }
 
-void parallel_for(int n, int threads, void (*fn)(void *ctx, int i), void *ctx) {
+void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx) {
     parallel_t p = {.n = n, .fn = fn, .ctx = ctx};
     atomic_init(&p.next, 0);
 
-    if (threads <= 0) {
-        threads = core_count();
-    }
+    int threads = VERBOSE ? 1 : core_count();
+#if defined(DEBUG_LIR) || defined(DEBUG_ASM) || defined(DEBUG_INTERVAL)
+    threads = 1;
+#endif
     threads = threads > n ? n : threads;
     threads = threads > PARALLEL_MAX_THREADS ? PARALLEL_MAX_THREADS : threads;
 
@@ -63,4 +67,50 @@ void parallel_for(int n, int threads, void (*fn)(void *ctx, int i), void *ctx) {
     for (int i = 0; i < count; ++i) {
         pthread_join(made[i], NULL);
     }
+}
+
+closure_task_t *closure_tasks_new(slice_t *modules, int *count) {
+    int n = 0;
+    SLICE_FOR(modules) {
+        n += ((module_t *) SLICE_VALUE(modules))->closures->count;
+    }
+    closure_task_t *tasks = mallocz(sizeof(closure_task_t) * (n + 1));
+    *count = n;
+
+    n = 0;
+    SLICE_FOR(modules) {
+        module_t *m = SLICE_VALUE(modules);
+        for (int j = 0; j < m->closures->count; ++j) {
+            closure_t *c = m->closures->take[j];
+            c->id = n;
+            tasks[n].closure = c;
+            tasks[n].module = m;
+            n++;
+        }
+    }
+    return tasks;
+}
+
+void closure_task_run(closure_task_t *task, void (*fn)(void *ctx, closure_t *c), void *ctx) {
+    closure_t *c = task->closure;
+    task->view = *task->module;
+    task->view.errors = slice_new();
+    task->view.current_closure = c;
+    task->view.unnamed_unique_count = &task->unnamed_unique_count;
+    task->unnamed_unique_count = global_var_unique_count;
+    task->first_name = task->view.var_unique_count;
+    c->module = &task->view;
+
+    jmp_buf caught;
+    error_catch = &caught;
+    if (setjmp(caught) == 0) {
+        fn(ctx, c);
+    }
+    error_catch = NULL;
+    c->module = task->module;
+}
+
+int closure_task_finish(closure_task_t *task) {
+    dump_errors_exit(&task->view);
+    return task->view.var_unique_count - task->first_name;
 }

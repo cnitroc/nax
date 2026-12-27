@@ -1,5 +1,7 @@
 #include "inline.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +12,7 @@
 #include "src/lir.h"
 #include "src/lower/abi.h"
 #include "src/module.h"
+#include "src/parallel.h"
 #include "src/symbol/symbol.h"
 #include "utils/custom_links.h"
 #include "utils/linked.h"
@@ -26,8 +29,6 @@
 #define INLINE_THRESHOLD_N 30
 #define INLINE_N_CALLEE_FRAME 256 // .n callee: bytes of stack aggregates it may bring along
 #define INLINE_N_CALLER_FRAME 1024 // .n caller: bytes of stack aggregates all inlined callees may add together
-
-static int64_t inline_site_count = 0;
 
 // ---------------------------------------------------------------------------------------------------------------
 // callee analysis
@@ -62,8 +63,12 @@ typedef struct {
     bool on_stack;
     bool recursive; // in a cycle of the call graph, a call to itself is one
     slice_t *edges; // int, closure indexes
-    callee_info_t *info; // built when first asked for, after the closure has done its own inlining
-    bool done; // the closure has done its own inlining
+    int level; // the longest way down the calls, a cycle counts as one closure
+    int turn; // the place of the closure in graph_t.turns
+    int64_t first_site; // the number of its first call site, no other closure has the numbers of its sites
+    int file; // the number of its path, see inline_path_index
+    callee_info_t *info; // of the closure as it is after its own inlining
+    atomic_bool done; // the closure and its info do not change any more
 } inode_t;
 
 static int op_cost(lir_op_t *op) {
@@ -366,6 +371,12 @@ typedef struct {
     int next_index;
     slice_t *stack; // int
     slice_t *order; // int, callee first
+    slice_t *cycles; // int, how many closures of the order each cycle has, 1 for a closure that is in none
+
+    closure_task_t *tasks;
+    int *turns; // the closures in the order the threads take them
+    pthread_mutex_t lock;
+    pthread_cond_t finished; // some closure is done
 } graph_t;
 
 static int graph_find(graph_t *g, char *ident) {
@@ -408,6 +419,7 @@ static void tarjan(graph_t *g, int v) {
             if (comp->count > 1) g->nodes[w].recursive = true;
             slice_push(g->order, (void *) (intptr_t) w);
         }
+        slice_push(g->cycles, (void *) (intptr_t) comp->count);
     }
 }
 
@@ -422,9 +434,9 @@ typedef struct {
     lir_operand_t *forward; // the arg operand that stands in for the param
 } clone_var_t;
 
-// splice_t.vars, one array for all splices
-static clone_var_t *clone_vars;
-static uint32_t clone_vars_cap;
+// splice_t.vars, one array for all splices of a thread
+static _Thread_local clone_var_t *clone_vars;
+static _Thread_local uint32_t clone_vars_cap;
 
 typedef struct {
     closure_t *caller;
@@ -622,6 +634,7 @@ typedef struct {
     op_index_t *index; // of those ops
     var_counts_t *fresh; // epoch + 1, the var holds an aggregate nobody else references
     int epoch; // grows at every label and branch of the caller itself
+    int64_t site; // the number of the next call it inlines
     bool in_loop; // the call site sits inside a loop of the caller
 } caller_state_t;
 
@@ -758,16 +771,18 @@ static int ret_root(splice_t *s, lir_var_t *v, param_mode_t *modes) {
 /**
  * Replace the call by a clone of the callee. Returns the operations that take the place of the call.
  */
-static linked_t *splice_call(closure_t *caller, closure_t *callee, callee_info_t *info, lir_op_t *call,
-                             caller_state_t *st, bool *result_fresh) {
+static linked_t *splice_call(closure_t *caller, inode_t *callee_node, lir_op_t *call, caller_state_t *st,
+                             bool *result_fresh) {
+    closure_t *callee = callee_node->c;
+    callee_info_t *info = callee_node->info;
     splice_t sp = {0};
     sp.caller = caller;
     sp.callee = callee;
     sp.info = info;
     sp.m = caller->module;
-    snprintf(sp.var_suffix, sizeof(sp.var_suffix), ".i%" PRId64, inline_site_count);
-    snprintf(sp.label_suffix, sizeof(sp.label_suffix), ".L%" PRId64, inline_site_count);
-    inline_site_count++;
+    snprintf(sp.var_suffix, sizeof(sp.var_suffix), ".i%" PRId64, st->site);
+    snprintf(sp.label_suffix, sizeof(sp.label_suffix), ".L%" PRId64, st->site);
+    st->site++;
     if (callee->var_count >= clone_vars_cap) {
         clone_vars_cap = (callee->var_count + 1) * 2;
         clone_vars = malloc(clone_vars_cap * sizeof(clone_var_t));
@@ -780,7 +795,7 @@ static linked_t *splice_call(closure_t *caller, closure_t *callee, callee_info_t
     sp.column = call->column;
     sp.callee_file = 0;
     if (callee->fndef->rel_path && (!caller->fndef->rel_path || strcmp(callee->fndef->rel_path, caller->fndef->rel_path) != 0)) {
-        sp.callee_file = inline_path_index(callee->fndef->rel_path);
+        sp.callee_file = callee_node->file;
     }
 
     slice_t *args = call->second->value;
@@ -1135,13 +1150,13 @@ static bool heur_branch_folds(op_index_t *x, lir_op_t *op, uint32_t id) {
     return d == DISP_SIMPLE && seen;
 }
 
-static callee_info_t *node_info(graph_t *g, int idx);
+static callee_info_t *node_info(graph_t *g, closure_t *c, int idx);
 
 static const char *heur_exit_symbols[] = {"rt_panic", RT_CALL_THROW_INDEX_OUT_ERROR, "exit", "_exit", "abort", NULL};
 
 // a call that does not return: os.Exit and runtime.throw in Go, here the runtime's panics, exit, and a closure
 // that goes straight into one of them
-static bool heur_exit_call(graph_t *g, lir_op_t *op) {
+static bool heur_exit_call(graph_t *g, closure_t *c, lir_op_t *op) {
     if ((op->code != LIR_OPCODE_CALL && op->code != LIR_OPCODE_RT_CALL) || op->first->assert_type != LIR_OPERAND_SYMBOL_LABEL) {
         return false;
     }
@@ -1152,18 +1167,18 @@ static bool heur_exit_call(graph_t *g, lir_op_t *op) {
         }
     }
     int idx = graph_find(g, ident);
-    callee_info_t *info = idx >= 0 ? node_info(g, idx) : NULL;
+    callee_info_t *info = idx >= 0 ? node_info(g, c, idx) : NULL;
     return info && info->never_returns; // FuncPropNeverReturns
 }
 
-// the ops from `from` on, up to a label or a branch, reach a call that does not return
-static bool heur_straight_to_exit(graph_t *g, lir_op_t **ops, int n, int from) {
+// the ops of c from `from` on, up to a label or a branch, reach a call that does not return
+static bool heur_straight_to_exit(graph_t *g, closure_t *c, lir_op_t **ops, int n, int from) {
     for (int i = from; i < n; ++i) {
         lir_op_t *op = ops[i];
         if (op->code == LIR_OPCODE_LABEL || lir_op_branch(op) || op->code == LIR_OPCODE_RETURN) {
             return false;
         }
-        if (heur_exit_call(g, op)) {
+        if (heur_exit_call(g, c, op)) {
             return true;
         }
     }
@@ -1211,7 +1226,7 @@ static void heur_callee(graph_t *g, closure_t *c, callee_info_t *info) {
     // FuncPropNeverReturns: the body goes straight into a call that does not return
     for (int i = 0; i < n; ++i) {
         if (ops[i]->code == LIR_OPCODE_FN_BEGIN) {
-            info->never_returns = heur_straight_to_exit(g, ops, n, i + 1);
+            info->never_returns = heur_straight_to_exit(g, c, ops, n, i + 1);
             break;
         }
     }
@@ -1276,7 +1291,7 @@ static void heur_callee(graph_t *g, closure_t *c, callee_info_t *info) {
             // deriveFlagsFromCallee: a param passed on as it is to a callee whose param feeds a branch (Go has no
             // props of the fn it analyzes, a call to itself gives none)
             int idx = graph_find(g, ((lir_symbol_label_t *) op->first->value)->ident);
-            callee_info_t *inner = idx >= 0 && g->nodes[idx].c != c ? node_info(g, idx) : NULL;
+            callee_info_t *inner = idx >= 0 && g->nodes[idx].c != c ? node_info(g, c, idx) : NULL;
             slice_t *args = op->second->value;
             if (inner && inner->param_flags) {
                 for (int a = 0; a < args->count; ++a) {
@@ -1331,7 +1346,7 @@ static int heur_score(graph_t *g, caller_state_t *st, int pos, callee_info_t *in
     lir_op_t *call = ops[pos];
     // CallSiteOnPanicPath (Go leaves main.main out, to not annoy its users)
     if (!str_equal(caller->fndef->symbol_name ? caller->fndef->symbol_name : "", "main.main") &&
-        heur_straight_to_exit(g, ops, st->nops, pos + 1)) {
+        heur_straight_to_exit(g, caller, ops, st->nops, pos + 1)) {
         heur_apply(ADJ_PANIC_PATH, threshold, &score, &mask);
     }
     if (st->in_loop) {
@@ -1367,15 +1382,22 @@ static int heur_score(graph_t *g, caller_state_t *st, int pos, callee_info_t *in
     return score;
 }
 
-// the info of a closure that has done its own inlining, NULL before that
-static callee_info_t *node_info(graph_t *g, int idx) {
+/**
+ * The info c gets of the closure idx, NULL when the turn of that one is not before the turn of c: what c sees does not
+ * depend on the threads. The closures start in the order of their turns, so one with an earlier turn is done or some
+ * thread works on it, and the first one that is not done waits for no other.
+ */
+static callee_info_t *node_info(graph_t *g, closure_t *c, int idx) {
     inode_t *node = &g->nodes[idx];
-    if (!node->info && node->done) {
-        // set before heur_callee: a call back into this closure finds the info as it is so far
-        node->info = callee_analyze(node->c);
-        if (!node->info->reject) {
-            heur_callee(g, node->c, node->info);
+    if (node->turn >= g->nodes[c->id].turn) {
+        return NULL;
+    }
+    if (!atomic_load_explicit(&node->done, memory_order_acquire)) {
+        pthread_mutex_lock(&g->lock);
+        while (!atomic_load_explicit(&node->done, memory_order_acquire)) {
+            pthread_cond_wait(&g->finished, &g->lock);
         }
+        pthread_mutex_unlock(&g->lock);
     }
     return node->info;
 }
@@ -1690,6 +1712,7 @@ static void inline_closure(graph_t *g, inode_t *node) {
     st.index = op_index_new(caller);
     op_index_build(st.index, st.ops, NULL, st.nops, true);
     st.fresh = var_counts_new(caller);
+    st.site = node->first_site;
 
     linked_t *out = linked_new();
     int64_t original_ops = caller->operations->count;
@@ -1727,8 +1750,8 @@ static void inline_closure(graph_t *g, inode_t *node) {
                 if (callee->fndef->inline_kind == AST_INLINE_NEVER) {
                     break;
                 }
-                // a callee that is not recursive comes before its callers: it is done
-                callee_info_t *info = node_info(g, idx);
+                // a callee that is not recursive has its turn before its callers
+                callee_info_t *info = node_info(g, caller, idx);
                 if (info->reject) {
                     site_no(caller, callee, op, target, info->reject);
                     break;
@@ -1739,7 +1762,7 @@ static void inline_closure(graph_t *g, inode_t *node) {
                 assert(args->count == info->params->count);
 
                 // a symbol the callee reaches must be reachable from here
-                if (callee->module != caller->module && info->local_symbol) {
+                if (g->tasks[idx].module != g->tasks[caller->id].module && info->local_symbol) {
                     site_no(caller, callee, op, target, "module-local symbol");
                     break;
                 }
@@ -1765,7 +1788,7 @@ static void inline_closure(graph_t *g, inode_t *node) {
                 }
 
                 bool fresh = false;
-                linked_t *body = splice_call(caller, callee, info, op, &st, &fresh);
+                linked_t *body = splice_call(caller, callee_node, op, &st, &fresh);
                 frame_added += callee_frame;
                 // the poll of a .n callee is at its entry; inside a loop of the caller that is a poll per round
                 if (!caller_x && !callee->fndef->is_x && st.in_loop) {
@@ -1805,60 +1828,127 @@ static void inline_closure(graph_t *g, inode_t *node) {
     free(marks);
 }
 
-void inline_modules(slice_t *modules) {
-    graph_t g = {0};
-    int count = 0;
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-        count += m->closures->count;
-    }
-    if (count == 0) {
-        return;
-    }
-
-    g.nodes = calloc(count, sizeof(inode_t));
-    g.count = count;
-    g.index = table_new();
-    g.stack = slice_new();
-    g.order = slice_new();
-
-    int k = 0;
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-        for (int j = 0; j < m->closures->count; ++j) {
-            closure_t *c = m->closures->take[j];
-            g.nodes[k].c = c;
-            g.nodes[k].edges = slice_new();
-            table_set(g.index, c->linkident, (void *) (intptr_t) (k + 1));
-            k++;
-        }
-    }
-
-    for (int i = 0; i < g.count; ++i) {
-        closure_t *c = g.nodes[i].c;
-        LINKED_FOR(c->operations) {
-            lir_op_t *op = LINKED_VALUE();
-            if (op->code == LIR_OPCODE_CALL && !op->raw_call && op->first->assert_type == LIR_OPERAND_SYMBOL_LABEL) {
-                int idx = graph_find(&g, ((lir_symbol_label_t *) op->first->value)->ident);
-                if (idx >= 0) {
-                    slice_push(g.nodes[i].edges, (void *) (intptr_t) idx);
-                }
+static void inline_edges(void *ctx, int i) {
+    graph_t *g = ctx;
+    LINKED_FOR(g->nodes[i].c->operations) {
+        lir_op_t *op = LINKED_VALUE();
+        if (op->code == LIR_OPCODE_CALL && !op->raw_call && op->first->assert_type == LIR_OPERAND_SYMBOL_LABEL) {
+            int idx = graph_find(g, ((lir_symbol_label_t *) op->first->value)->ident);
+            if (idx >= 0) {
+                slice_push(g->nodes[i].edges, (void *) (intptr_t) idx);
             }
         }
     }
+}
+
+static void inline_node(void *ctx, closure_t *c) {
+    graph_t *g = ctx;
+    inline_closure(g, &g->nodes[c->id]);
+    // the aggregates the closure keeps are scalars from here on, also in the clones of it
+    agg_opt(c);
+}
+
+static void inline_turn(void *ctx, int i) {
+    graph_t *g = ctx;
+    inode_t *node = &g->nodes[g->turns[i]];
+    closure_task_run(&g->tasks[g->turns[i]], inline_node, g);
+
+    // it numbers the vars of the closure too, the threads that clone it write nothing of it
+    node->info = callee_analyze(node->c);
+    if (!node->info->reject) {
+        heur_callee(g, node->c, node->info);
+    }
+
+    pthread_mutex_lock(&g->lock);
+    atomic_store_explicit(&node->done, true, memory_order_release);
+    pthread_cond_broadcast(&g->finished);
+    pthread_mutex_unlock(&g->lock);
+}
+
+/**
+ * The order in which the threads take the closures: one level of the call graph after the other from the leaves up, so
+ * a closure rarely has to wait for a callee. In a level the order is the one of tarjan.
+ */
+static void graph_turns(graph_t *g) {
+    int levels = 0;
+    int at = 0; // in g->order
+    for (int i = 0; i < g->cycles->count; ++i) {
+        int size = (int) (intptr_t) g->cycles->take[i];
+        int level = 0;
+        for (int k = at; k < at + size; ++k) {
+            slice_t *edges = g->nodes[(int) (intptr_t) g->order->take[k]].edges;
+            for (int e = 0; e < edges->count; ++e) {
+                // the callees outside of the cycle have their level, those in it have 0
+                int below = g->nodes[(int) (intptr_t) edges->take[e]].level;
+                level = below > level ? below : level;
+            }
+        }
+        for (int k = at; k < at + size; ++k) {
+            g->nodes[(int) (intptr_t) g->order->take[k]].level = level + 1;
+        }
+        levels = level + 1 > levels ? level + 1 : levels;
+        at += size;
+    }
+
+    int *start = calloc(levels + 2, sizeof(int)); // the first turn of each level
+    for (int i = 0; i < g->count; ++i) {
+        start[g->nodes[i].level + 1]++;
+    }
+    for (int i = 1; i <= levels + 1; ++i) {
+        start[i] += start[i - 1];
+    }
+    g->turns = calloc(g->count, sizeof(int));
+    for (int i = 0; i < g->count; ++i) {
+        int v = (int) (intptr_t) g->order->take[i];
+        g->nodes[v].turn = start[g->nodes[v].level]++;
+        g->turns[g->nodes[v].turn] = v;
+    }
+}
+
+void inline_modules(slice_t *modules) {
+    graph_t g = {0};
+    g.tasks = closure_tasks_new(modules, &g.count);
+    if (g.count == 0) {
+        return;
+    }
+
+    g.nodes = calloc(g.count, sizeof(inode_t));
+    g.index = table_new();
+    g.stack = slice_new();
+    g.order = slice_new();
+    g.cycles = slice_new();
+    pthread_mutex_init(&g.lock, NULL);
+    pthread_cond_init(&g.finished, NULL);
 
     for (int i = 0; i < g.count; ++i) {
+        inode_t *node = &g.nodes[i];
+        node->c = g.tasks[i].closure;
+        node->edges = slice_new();
+        table_set(g.index, node->c->linkident, (void *) (intptr_t) (i + 1));
+        char *path = node->c->fndef->rel_path;
+        if (path) {
+            bool same = i > 0 && node[-1].c->fndef->rel_path == path;
+            node->file = same ? node[-1].file : inline_path_index(path);
+        }
+    }
+
+    parallel_for(g.count, inline_edges, &g);
+    int64_t sites = 0;
+    for (int i = 0; i < g.count; ++i) {
+        g.nodes[i].first_site = sites;
+        sites += g.nodes[i].edges->count;
         if (!g.nodes[i].visited) {
             tarjan(&g, i);
         }
     }
+    graph_turns(&g);
 
-    // callee first
-    for (int i = 0; i < g.order->count; ++i) {
-        int v = (int) (intptr_t) g.order->take[i];
-        inline_closure(&g, &g.nodes[v]);
-        // the aggregates the closure keeps are scalars from here on, also in the clones of it
-        agg_opt(g.nodes[v].c);
-        g.nodes[v].done = true;
+    parallel_for(g.count, inline_turn, &g);
+    for (int i = 0; i < g.count; ++i) {
+        closure_task_t *task = &g.tasks[(int) (intptr_t) g.order->take[i]];
+        int names = closure_task_finish(task);
+        task->module->var_unique_count += names;
     }
+    pthread_cond_destroy(&g.finished);
+    pthread_mutex_destroy(&g.lock);
 }

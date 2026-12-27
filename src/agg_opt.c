@@ -61,7 +61,7 @@ static void reject(sroa_t *s, cand_t *c) {
 
 // .x code has no collector: a pointer may live in a scalar like any integer. .n keeps pointers in their
 // aggregates, so that the stack maps still find them.
-static bool sroa_pointers = false;
+static _Thread_local bool sroa_pointers = false;
 
 static bool leaf_kind_ok(type_t t) {
     if (t.storage_kind == STORAGE_KIND_IND || t.storage_size <= 0 || t.storage_size > 8) {

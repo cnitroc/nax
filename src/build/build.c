@@ -1415,7 +1415,7 @@ static void build_assembler(slice_t *modules) {
         str_replace_char(a.object_file_names[i], '/', '.');
     }
 
-    parallel_for(modules->count, VERBOSE ? 1 : 0, assembler_run, &a);
+    parallel_for(modules->count, assembler_run, &a);
     SLICE_FOR(modules) {
         callers_collect(((module_t *) SLICE_VALUE(modules))->closures);
     }
@@ -1686,17 +1686,8 @@ static void cleanup_temp_dir() {
     }
 }
 
-// a closure in the backend. The passes write the names they make, the line they are at and their errors into the module
-// of the closure, so each closure has a copy of it
-typedef struct {
-    closure_t *closure;
-    module_t *module;
-    module_t view;
-    int64_t unnamed_unique_count;
-    int first_name; // view.var_unique_count at the start
-} backend_t;
-
-static void backend_passes(closure_t *c) {
+static void backend_passes(void *ctx, closure_t *c) {
+    (void) ctx;
     debug_lir(c, "linear");
 
     // 构造 cfg
@@ -1738,23 +1729,14 @@ static void backend_passes(closure_t *c) {
 }
 
 static void backend_run(void *ctx, int i) {
-    backend_t *b = &((backend_t *) ctx)[i];
-    closure_t *c = b->closure;
-    b->view = *b->module;
-    b->view.errors = slice_new();
-    b->view.current_closure = c;
-    b->view.unnamed_unique_count = &b->unnamed_unique_count;
-    b->unnamed_unique_count = global_var_unique_count;
-    b->first_name = b->view.var_unique_count;
-    c->module = &b->view;
+    closure_task_run(((closure_task_t **) ctx)[i], backend_passes, NULL);
+}
 
-    // an error ends this closure only, backend reports it
-    jmp_buf caught;
-    error_catch = &caught;
-    if (setjmp(caught) == 0) {
-        backend_passes(c);
-    }
-    error_catch = NULL;
+static int backend_order(const void *a, const void *b) {
+    const closure_task_t *x = *(closure_task_t *const *) a;
+    const closure_task_t *y = *(closure_task_t *const *) b;
+    int d = y->closure->operations->count - x->closure->operations->count;
+    return d ? d : x->closure->id - y->closure->id;
 }
 
 /**
@@ -1762,35 +1744,24 @@ static void backend_run(void *ctx, int i) {
  * the others (types, symbols) and writes only its own, so the result does not depend on the threads.
  */
 static void backend(slice_t *modules) {
-    int count = 0;
-    SLICE_FOR(modules) {
-        count += ((module_t *) SLICE_VALUE(modules))->closures->count;
-    }
-    backend_t *list = mallocz(sizeof(backend_t) * (count + 1));
-    int n = 0;
-    SLICE_FOR(modules) {
-        module_t *m = SLICE_VALUE(modules);
-        for (int j = 0; j < m->closures->count; ++j) {
-            closure_t *c = m->closures->take[j];
-            c->id = n;
-            list[n++] = (backend_t) {.closure = c, .module = m};
-        }
-    }
+    int n;
+    closure_task_t *tasks = closure_tasks_new(modules, &n);
 
-    // the log and the dumps of the passes are read in the order of the closures
-    int threads = VERBOSE ? 1 : 0;
-#if defined(DEBUG_LIR) || defined(DEBUG_ASM) || defined(DEBUG_INTERVAL)
-    threads = 1;
-#endif
+    // the large ones first: one that starts last would run on while the other threads have nothing left
+    closure_task_t **order = mallocz(sizeof(closure_task_t *) * (n + 1));
+    for (int i = 0; i < n; ++i) {
+        order[i] = &tasks[i];
+    }
+    qsort(order, n, sizeof(closure_task_t *), backend_order);
+
     ct_rtype_frozen = true;
-    parallel_for(n, threads, backend_run, list);
+    parallel_for(n, backend_run, order);
     ct_rtype_frozen = false;
 
     for (int i = 0; i < n; ++i) {
-        backend_t *b = &list[i];
-        dump_errors_exit(&b->view); // of the first closure that has one, as if they had been compiled in order
-        b->closure->module = b->module;
-        lower_imm_symbols_merge(b->module, b->closure, b->first_name, b->view.var_unique_count);
+        closure_task_t *t = &tasks[i];
+        int names = closure_task_finish(t);
+        lower_imm_symbols_merge(t->module, t->closure, t->first_name, t->first_name + names);
     }
 }
 
