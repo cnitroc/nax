@@ -55,6 +55,46 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     return c;
 }
 
+asm_global_symbol_t *closure_symbol_new(closure_t *c, char *key, bool is_vtable) {
+    asm_global_symbol_t *symbol = NEW(asm_global_symbol_t);
+    symbol->name = mallocz(strlen(c->module->label_prefix) + 32);
+    symbol->const_key = key;
+    symbol->is_vtable = is_vtable;
+    symbol->const_names = c->module->var_unique_count;
+    slice_push(c->asm_symbols, symbol);
+    table_set(c->const_table, key, symbol);
+    return symbol;
+}
+
+void closure_symbols_merge(module_t *m, closure_t *c, int first, int last) {
+    int made = 0;
+    slice_t *symbols = slice_new();
+    SLICE_FOR(c->asm_symbols) {
+        asm_global_symbol_t *symbol = SLICE_VALUE(c->asm_symbols);
+        char *key = symbol->const_key;
+        if (!key) {
+            slice_push(symbols, symbol);
+            continue;
+        }
+
+        asm_global_symbol_t *known = table_get(m->global_symbol_table, key);
+        if (known) {
+            strcpy(symbol->name, known->name);
+            continue;
+        }
+        int number = m->var_unique_count + (symbol->const_names - first) + made++;
+        strcpy(symbol->name, ident_with_count(m->label_prefix, symbol->is_vtable ? "vtable" : "g", number));
+        if (!symbol->is_vtable) {
+            symbol_table_set_raw_string(m, symbol->name, type_kind_new(TYPE_RAW_STRING), symbol->const_strlen);
+        }
+        symbol->const_key = NULL;
+        table_set(m->global_symbol_table, key, symbol);
+        slice_push(symbols, symbol);
+    }
+    c->asm_symbols = symbols;
+    m->var_unique_count += last - first + made;
+}
+
 uint32_t lir_var_number(closure_t *c, lir_var_t *var) {
     var->id = (uint32_t) table_count(c->var_ids, var->ident);
     if (!var->id) {

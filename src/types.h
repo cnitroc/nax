@@ -86,10 +86,12 @@ typedef struct {
     uint8_t *value; // 符号值
     slice_t *relocs; // asm_global_reloc_t, the addresses in value, NULL when it has none
 
-    // a constant of an op: the module keeps one symbol for each content, see lower_imm_symbols_merge
+    // a constant of an op or a vtable, until the closures that made it are merged: the module keeps one symbol for each
+    // content, see closure_symbols_merge
     char *const_key; // names the content, NULL for any other symbol
-    int const_names; // the names the closure had made when it needed the constant
-    int const_strlen;
+    bool is_vtable;
+    int const_names; // the names the closure had made when it needed the symbol
+    int const_strlen; // of a constant
 } asm_global_symbol_t;
 
 typedef struct {
@@ -703,6 +705,7 @@ typedef struct closure_t {
     bitmap_t *stack_gc_bits;
     int safepoint_count; // the safepoints native made so far, each has its .preempt.N / .sp.end.N labels
     slice_t *stack_aggs; // stack_agg_t*, in the order lir_stack_alloc made them
+    slice_t *new_rtype_aggs; // the ones of a type that has no rtype yet, while linear runs on all cores. NULL after it
     table_t *stack_pins; // var ident before ssa -> the var, a & or an as anyptr took the address it points to
 
     // runtime 参数可能保存在 stack 也可能保存在 reg 中。
@@ -722,10 +725,15 @@ typedef struct closure_t {
     slice_t *asm_build_temps; // 架构相关编译临时
     slice_t *asm_symbols; // asm_global_symbol_t
     table_t *local_imm_table;
-    table_t *const_table; // asm_global_symbol_t.const_key -> the symbol, of the constants of the closure
+    table_t *const_table; // asm_global_symbol_t.const_key -> the symbol, of the constants and vtables of the closure
+
+    // what linear knows of the vars of the closure beside the symbol table, NULL as long as there is none
+    table_t *temp_symbols; // ident -> symbol_t, the vars linear made that an expression names
+    table_t *storages; // ident -> lir_var_t, the address of the stack slot (.x) or shared cell (.n) the var is in
+
     int const_count;
 
-    // the backend numbers the names it makes per closure, the closures are compiled at the same time
+    // linear and the backend number the names they make per closure, the closures are compiled at the same time
     int id; // of the closure in the build
     int label_count;
     int child_count; // the parts intervals were split into

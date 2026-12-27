@@ -1409,7 +1409,7 @@ static void build_assembler(slice_t *modules) {
             // the program entry has no caller, its link symbol is pinned by linkid
             bool is_entry = str_equal(c->fndef->symbol_name, FN_MAIN_LINKID) ||
                             (c->fndef->linkid && str_equal(c->fndef->linkid, FN_MAIN_LINKID));
-            if (s->ref_count == 0 && !is_entry) {
+            if (!s->is_used && !is_entry) {
                 continue;
             }
 
@@ -1784,7 +1784,7 @@ static void backend(slice_t *modules) {
     for (int i = 0; i < n; ++i) {
         closure_task_t *t = &tasks[i];
         int names = closure_task_finish(t);
-        lower_imm_symbols_merge(t->module, t->closure, t->first_name, t->first_name + names);
+        closure_symbols_merge(t->module, t->closure, t->first_name, t->first_name + names);
     }
 }
 
@@ -1832,10 +1832,7 @@ static void build_compiler(slice_t *modules, bool is_archive) {
     }
 
     // linear: 先把所有 module 编译为 lir，inline 需要在 caller 处看到 callee 的 lir
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-        linear(m);
-    }
+    linear(modules);
 
     // fns nothing reachable from main calls skip inline, agg_opt and the backend
     if (!is_archive) {

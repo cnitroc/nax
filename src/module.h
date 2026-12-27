@@ -44,10 +44,6 @@ static inline char *ident_with_count(char *prefix, char *ident, int64_t count) {
     return result;
 }
 
-static inline char *label_ident_with_unique(char *ident) {
-    return ident_with_count(NULL, ident, global_var_unique_count++);
-}
-
 static inline char *label_ident_with_prefix(module_t *m, char *ident) {
     assert(m->label_prefix);
     return ident_with_count(m->label_prefix, ident, m->var_unique_count++);

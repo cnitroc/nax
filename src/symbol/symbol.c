@@ -197,8 +197,10 @@ symbol_t *symbol_table_get(char *ident) {
         return NULL;
     }
 
-    // 引用计数
-    s->ref_count += 1;
+    // linear runs on all cores: a symbol all of them name is written once, not each time
+    if (!atomic_load_explicit(&s->is_used, memory_order_relaxed)) {
+        atomic_store_explicit(&s->is_used, true, memory_order_relaxed);
+    }
 
     return s;
 }

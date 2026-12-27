@@ -444,7 +444,6 @@ typedef struct {
     bool written; // Assigned or addressed anywhere in the lexical scope.
     bool shared_capture; // The variable lives in a shared .n cell.
     bool address_taken; // A local scalar with an explicit address needs a stable slot across SSA definitions.
-    char *storage_ident; // Address of the stack slot (.x) or shared cell (.n).
     uint32_t mark; // the macro expansion the name was written in, 0 outside macros, see local_ident_t
     ast_expr_t *reg; // #naked asm: the register a parameter or a result is in
 } ast_var_decl_t;

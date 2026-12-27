@@ -199,13 +199,13 @@ void dce_modules(slice_t *modules, bool final) {
     d.data_live = calloc(d.data_count + 1, sizeof(bool));
 
     // roots: the entry, and every fn something outside the nax code may call by name. build_assembler emits a
-    // #linkid fn only when nax code names it somewhere (ref_count), dead code included: such a fn stays
+    // #linkid fn only when nax code names it somewhere (is_used), dead code included: such a fn stays
     for (int i = 0; i < d.count; ++i) {
         closure_t *c = d.tasks[i].closure;
         bool root = str_equal(c->linkident, FN_MAIN_LINKID);
         if (!root && c->fndef->linkid) {
             symbol_t *s = symbol_table_get_noref(c->fndef->symbol_name);
-            root = s && s->ref_count > 0;
+            root = s && s->is_used;
         }
         if (root) {
             dce_mark_fn(&d, i);

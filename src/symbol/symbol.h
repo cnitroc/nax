@@ -5,6 +5,7 @@
 #include "utils/helper.h"
 #include "utils/linked.h"
 #include "utils/table.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #define PACKAGE_MAIN_IDENT "main"
@@ -71,7 +72,7 @@ typedef struct {
     void *ast_value; // ast_typedef_stmt/ast_var_decl/ast_fndef_t/closure_t/ast_constdef_stmt_t/ast_errset_stmt_t
     module_t *owner; // 模块声明的所属 module; 局部、内建和编译器生成符号为 NULL
     bool is_pub; // owner 非 NULL 时表示能否被其他 module 访问
-    int64_t ref_count; // 引用计数
+    atomic_bool is_used; // code names it, see symbol_table_get
     void *data;
 } symbol_t;
 

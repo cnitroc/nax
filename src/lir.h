@@ -367,13 +367,19 @@ static inline lir_var_t *lir_var_typed(char *ident, type_t type) {
     return var;
 }
 
-static inline lir_var_t *lir_var_new(module_t *m, char *ident) {
-    symbol_t *s = symbol_table_get(ident);
-    assertf(s, "notfound symbol=%s", ident);
-    assertf(s->type == SYMBOL_VAR, "symbol=%s type not var", ident);
+/**
+ * A constant or a vtable, which a module has once for each content: key names the content. The closure has one for each
+ * key, it gets its name when the closures are merged, all that refer to it share the string.
+ */
+asm_global_symbol_t *closure_symbol_new(closure_t *c, char *key, bool is_vtable);
 
-    return lir_var_typed(ident, ((ast_var_decl_t *) s->ast_value)->type);
-}
+/**
+ * After a pass that ran on all closures at the same time, in the order of the closures: what c made with
+ * closure_symbol_new becomes symbols of the module m. One the module has from an earlier closure gives its name to the
+ * ops of c, a new one gets a name of the module. first and last are the names of m when the pass started c and when it
+ * was done, m->var_unique_count goes on as if the closures had been compiled one after the other.
+ */
+void closure_symbols_merge(module_t *m, closure_t *c, int first, int last);
 
 uint32_t lir_var_number(closure_t *c, lir_var_t *var);
 
@@ -566,11 +572,6 @@ static inline lir_operand_t *lir_stack_operand(module_t *m, int64_t slot, uint64
     stack->kind = kind;
 
     return operand_new(LIR_OPERAND_STACK, stack);
-}
-
-static inline lir_operand_t *lir_var_operand(module_t *m, char *ident) {
-    lir_var_t *var = lir_var_new(m, ident);
-    return operand_new(LIR_OPERAND_VAR, var);
 }
 
 static inline lir_operand_t *lir_label_operand(char *ident, bool is_local) {
@@ -990,7 +991,12 @@ static inline lir_op_t *lir_op_label_with_prefix(module_t *m, char *ident) {
     return lir_op_label(unique_ident, true);
 }
 
-// a label the backend makes: .L<closure>_<n>, the closures of a module share its object file
+// a label linear makes: <ident>_<closure>_<n>, the closures of a module share its object file
+static inline char *lir_label_ident(closure_t *c, char *ident) {
+    return ident_with_count(NULL, ident_with_count(NULL, ident, c->id), c->label_count++);
+}
+
+// a label the backend makes: .L<closure>_<n>
 static inline lir_op_t *lir_op_local_label(closure_t *c) {
     char ident[32];
     snprintf(ident, sizeof(ident), TEMP_LABEL "%d", c->id);
@@ -1183,6 +1189,12 @@ static inline bool stack_gc_bits_mark(closure_t *c, type_t t, int64_t end) {
     return has_ptr;
 }
 
+// the words of agg, at its place in the frame, that hold a pointer
+static inline void stack_agg_mark(closure_t *c, stack_agg_t *agg) {
+    ct_register_rtype(agg->type); // 不能直接 reflect_type，它每次都会往 ct_data 追加一份 gc bits 和字段表
+    agg->has_ptr = stack_gc_bits_mark(c, agg->type, -((lir_stack_t *) agg->operand->value)->slot);
+}
+
 /**
  * 返回 stack, 可以用来直接 push 值进去
  * @param c
@@ -1205,15 +1217,9 @@ static inline lir_op_t *lir_stack_alloc(closure_t *c, type_t t, lir_operand_t *d
     c->stack_offset += size;
     c->stack_offset = align_up(c->stack_offset, POINTER_SIZE); // 按照 8byte 对齐
 
-    ct_register_rtype(t); // 通常 infer 已注册过。不能直接 reflect_type，它每次都会往 ct_data 追加一份 gc bits 和字段表
-    rtype_t rtype = *(rtype_t *) ct_list_value(ct_rtype_list, ct_rtype_index(type_hash(t)));
-    assert(rtype.gc_heap_size == size);
-
-    stack_agg_t *agg = NEW(stack_agg_t);
-    agg->has_ptr = stack_gc_bits_mark(c, t, c->stack_offset);
-
     lir_operand_t *src_operand = lir_stack_operand(m, -c->stack_offset, size, t.map_imm_kind);
 
+    stack_agg_t *agg = NEW(stack_agg_t);
     agg->size = align_up(size, POINTER_SIZE);
     agg->type = t;
     agg->id = c->stack_aggs->count;
@@ -1221,25 +1227,14 @@ static inline lir_op_t *lir_stack_alloc(closure_t *c, type_t t, lir_operand_t *d
     slice_push(c->stack_aggs, agg);
     ((lir_stack_t *) src_operand->value)->agg = agg;
 
+    // 通常 infer 已注册过
+    if (c->new_rtype_aggs && ct_rtype_find(type_hash(t)) < 0) {
+        slice_push(c->new_rtype_aggs, agg);
+    } else {
+        stack_agg_mark(c, agg);
+    }
+
     return lir_op_lea(dst_operand, src_operand);
-}
-
-static inline lir_operand_t *global_var_operand(module_t *m, type_t type) {
-    assert(type.kind > 0);
-
-    string unique_ident = var_unique_ident(m, TEMP_IDENT);
-
-    // 注册到符号表
-    ast_var_decl_t *var_decl = NEW(ast_var_decl_t);
-    var_decl->type = type_copy(m, type);
-    var_decl->ident = unique_ident;
-
-    // 添加到符号表中
-    symbol_table_set(unique_ident, SYMBOL_VAR, var_decl, false);
-
-    lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var_new(m, unique_ident));
-
-    return target;
 }
 
 static inline lir_operand_t *temp_var_operand(module_t *m, type_t type) {
