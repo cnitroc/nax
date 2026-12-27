@@ -173,16 +173,17 @@ static linked_t *riscv64_lower_ternary(closure_t *c, lir_op_t *op) {
     }
 
     // RISC-V对这些指令要求两个操作数都在寄存器中
-    if (op->code == LIR_OPCODE_MUL ||
-        op->code == LIR_OPCODE_UMULH ||
-        op->code == LIR_OPCODE_SMULH ||
-        op->code == LIR_OPCODE_UDIV ||
-        op->code == LIR_OPCODE_UREM ||
-        op->code == LIR_OPCODE_SDIV ||
-        op->code == LIR_OPCODE_SREM ||
-        op->code == LIR_OPCODE_XOR ||
-        op->code == LIR_OPCODE_OR ||
-        op->code == LIR_OPCODE_AND) {
+    if ((op->code == LIR_OPCODE_MUL ||
+         op->code == LIR_OPCODE_UMULH ||
+         op->code == LIR_OPCODE_SMULH ||
+         op->code == LIR_OPCODE_UDIV ||
+         op->code == LIR_OPCODE_UREM ||
+         op->code == LIR_OPCODE_SDIV ||
+         op->code == LIR_OPCODE_SREM ||
+         op->code == LIR_OPCODE_XOR ||
+         op->code == LIR_OPCODE_OR ||
+         op->code == LIR_OPCODE_AND) &&
+        !lir_operand_in_reg(op->second)) {
         op->second = riscv64_convert_use_var(c, list, op->second);
     }
 

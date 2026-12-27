@@ -248,6 +248,11 @@ static bool is_callee_saved(int reg_id) {
     return alloc_regs[reg_id]->flag & FLAG(LIR_FLAG_CALLEE_SAVED);
 }
 
+// #naked asm has no prologue to save a callee-saved register in, the values the compiler adds take none of them
+static bool takes_reg(closure_t *c, interval_t *current, int reg_id) {
+    return (FLAG(current->alloc_type) & alloc_regs[reg_id]->flag) && !(c->fndef->is_naked && is_callee_saved(reg_id));
+}
+
 static uint8_t find_free_reg(allocate_t *a, interval_t *current, int *free_pos) {
     uint8_t full_reg_id = 0; // 能够用于整个 current lifetime 的寄存器中空闲时间最长的
     uint8_t max_part_reg_id = 0; // 需要 split current to unhandled
@@ -633,8 +638,7 @@ static void free_positions(closure_t *c, allocate_t *a, int *free_pos) {
     memset(free_pos, -1, sizeof(int) * UINT8_MAX);
 
     for (int i = 1; i < alloc_reg_count(); ++i) {
-        reg_t *reg = alloc_regs[i];
-        if (!(FLAG(a->current->alloc_type) & reg->flag)) {
+        if (!takes_reg(c, a->current, i)) {
             // already set 0
             continue;
         }
@@ -807,8 +811,7 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
     memset(block_pos, -1, sizeof(block_pos)); // 用于记录寄存器从什么时候开始 block
 
     for (int reg_id = 1; reg_id < alloc_reg_count(); ++reg_id) {
-        reg_t *reg = alloc_regs[reg_id];
-        if (!(FLAG(a->current->alloc_type) & reg->flag)) {
+        if (!takes_reg(c, a->current, reg_id)) {
             continue;
         }
         // 这里包含了 use_pos 的设置
