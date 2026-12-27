@@ -699,8 +699,6 @@ typedef struct closure_t {
 
     // gc 使用
     int64_t stack_offset; // 用于栈区内存分配，基于 rbp 计算，值 > 0. rsp 在函数的入口点之前应该始终保持 16byte 对齐
-    slice_t *stack_vars; // 与栈增长顺序一致,随着栈的增长而填入, 其存储的值为 *lir_var_t
-
     int64_t call_stack_max_offset; // 用于函数调用时需要通过内存进行传递的参数, 多个函数调用取最大栈空间即可
     bitmap_t *stack_gc_bits;
     int safepoint_count; // the safepoints native made so far, each has its .preempt.N / .sp.end.N labels

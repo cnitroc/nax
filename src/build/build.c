@@ -1688,6 +1688,7 @@ static void cleanup_temp_dir() {
 
 static void backend_passes(void *ctx, closure_t *c) {
     (void) ctx;
+    arena_scratch_begin();
     debug_lir(c, "linear");
 
     // 构造 cfg
@@ -1723,13 +1724,21 @@ static void backend_passes(void *ctx, closure_t *c) {
     debug_block_lir(c, "reg_alloc");
 
     // 基于 arch 生成汇编
+    // the assembler reads the ops and the names in them, and the gc bits of the frame
+    arena_keep_begin();
     cross_native(c);
+    bitmap_t *gc_bits = bitmap_new(c->stack_gc_bits->size);
+    bitmap_copy(gc_bits, c->stack_gc_bits);
+    c->stack_gc_bits = gc_bits;
+    arena_keep_end();
 
     debug_asm(c);
 }
 
 static void backend_run(void *ctx, int i) {
-    closure_task_run(((closure_task_t **) ctx)[i], backend_passes, NULL);
+    closure_task_t *task = ((closure_task_t **) ctx)[i];
+    closure_task_run(task, backend_passes, NULL);
+    arena_scratch_end(task->view.errors->count > 0);
 }
 
 static int backend_order(const void *a, const void *b) {

@@ -6,10 +6,143 @@
 
 _Thread_local arena_t arena_thread;
 
+typedef struct scratch_chunk {
+    struct scratch_chunk *next;
+    uint8_t *end;
+} scratch_chunk_t;
+
+static _Thread_local struct {
+    arena_t other; // the arena not in use: the one of the thread in the scratch, the one of the scratch in a keep
+    scratch_chunk_t *chunks;
+    scratch_chunk_t *at; // the chunk in use, the ones after it are zeroed
+    scratch_chunk_t *large; // the blocks with a chunk of their own
+    bool active;
+    int keeps; // how many keeps are open
+} scratch;
+
+static scratch_chunk_t *scratch_chunk_new(size_t size) {
+    scratch_chunk_t *chunk = calloc(1, sizeof(scratch_chunk_t) + size);
+    if (chunk) {
+        chunk->end = (uint8_t *) (chunk + 1) + size;
+    }
+    return chunk;
+}
+
+static void scratch_use(scratch_chunk_t *chunk) {
+    scratch.at = chunk;
+    arena_thread.cur = (uint8_t *) (chunk + 1);
+    arena_thread.end = chunk->end;
+}
+
+// arena_alloc_chunk in the scratch
+static void *scratch_alloc_chunk(size_t size, size_t need) {
+    if (need >= ARENA_LARGE) {
+        scratch_chunk_t *own = scratch_chunk_new(need);
+        if (!own) {
+            return NULL;
+        }
+        own->next = scratch.large;
+        scratch.large = own;
+        uint64_t *header = (uint64_t *) (own + 1);
+        *header = size;
+        return (uint8_t *) header + ARENA_HEADER;
+    }
+
+    // the rest of the chunk stays unused, it is zero as it is
+    scratch_chunk_t *next = scratch.at ? scratch.at->next : scratch.chunks;
+    if (!next) {
+        next = scratch_chunk_new(ARENA_CHUNK_SIZE);
+        if (!next) {
+            return NULL;
+        }
+        if (scratch.at) {
+            scratch.at->next = next;
+        } else {
+            scratch.chunks = next;
+        }
+    }
+    scratch_use(next);
+    return arena_alloc(size);
+}
+
+void arena_scratch_begin(void) {
+    scratch.active = true;
+    scratch.keeps = 0;
+    scratch.other = arena_thread;
+    arena_thread = (arena_t) {0};
+    if (scratch.chunks) {
+        scratch_use(scratch.chunks);
+    }
+}
+
+void arena_scratch_end(bool keep) {
+    // an error may leave a keep open
+    if (scratch.keeps > 0) {
+        scratch.keeps = 1;
+        arena_keep_end();
+    }
+    uint8_t *cur = arena_thread.cur;
+    arena_thread = scratch.other;
+    scratch.active = false;
+
+    if (keep) {
+        scratch.chunks = NULL;
+    } else {
+        for (scratch_chunk_t *c = scratch.chunks; c && scratch.at; c = c->next) {
+            uint8_t *from = (uint8_t *) (c + 1);
+            uint8_t *to = c == scratch.at ? cur : c->end;
+#ifdef ARENA_POISON
+            memset(from, 0xDD, c->end - from);
+#else
+            memset(from, 0, to - from);
+#endif
+            if (c == scratch.at) {
+                break;
+            }
+        }
+#ifdef ARENA_POISON
+        // nobody uses the memory again, a pass that still does finds the poison
+        for (scratch_chunk_t *c = scratch.large; c; c = c->next) {
+            memset(c + 1, 0xDD, c->end - (uint8_t *) (c + 1));
+        }
+        scratch.chunks = NULL;
+#else
+        while (scratch.large) {
+            scratch_chunk_t *next = scratch.large->next;
+            free(scratch.large);
+            scratch.large = next;
+        }
+#endif
+    }
+    scratch.large = NULL;
+    scratch.at = NULL;
+}
+
+static void scratch_swap(void) {
+    arena_t in_use = arena_thread;
+    arena_thread = scratch.other;
+    scratch.other = in_use;
+}
+
+void arena_keep_begin(void) {
+    if (scratch.active && scratch.keeps++ == 0) {
+        scratch_swap();
+    }
+}
+
+void arena_keep_end(void) {
+    if (scratch.active && --scratch.keeps == 0) {
+        scratch_swap();
+    }
+}
+
 void *arena_alloc_chunk(size_t size) {
     size_t need = ((size + 7) & ~(size_t) 7) + ARENA_HEADER;
     if (need < size) {
         return NULL;
+    }
+    if (scratch.active && scratch.keeps == 0) {
+        return scratch_alloc_chunk(size, need);
     }
     if (need >= ARENA_LARGE) {
         uint8_t *own = calloc(1, need);

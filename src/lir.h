@@ -788,7 +788,9 @@ static inline lir_operand_t *lir_operand_copy(lir_operand_t *operand) {
 
     if (new_operand->assert_type == LIR_OPERAND_REG) {
         reg_t *reg = new_operand->value;
+        arena_keep_begin(); // the ops of the assembler refer to it
         reg_t *new_reg = NEW(reg_t);
+        arena_keep_end();
         new_reg->name = reg->name;
         new_reg->index = reg->index;
         new_reg->size = reg->size;
@@ -992,7 +994,10 @@ static inline lir_op_t *lir_op_label_with_prefix(module_t *m, char *ident) {
 static inline lir_op_t *lir_op_local_label(closure_t *c) {
     char ident[32];
     snprintf(ident, sizeof(ident), TEMP_LABEL "%d", c->id);
-    return lir_op_label(ident_with_count(NULL, ident, c->label_count++), true);
+    arena_keep_begin(); // the assembler reads the names of labels
+    char *name = ident_with_count(NULL, ident, c->label_count++);
+    arena_keep_end();
+    return lir_op_label(name, true);
 }
 
 static inline lir_op_t *lir_op_bal(lir_operand_t *label) {
@@ -1911,20 +1916,6 @@ static inline slice_t *extract_reg_operands(lir_op_t *op, flag_t vr_flag) {
 
 static inline bool lir_is_mem(lir_operand_t *operand) {
     return operand->assert_type == LIR_OPERAND_STACK || operand->assert_type == LIR_OPERAND_INDIRECT_ADDR;
-}
-
-/**
- * 该函数能够成立的依据是，即使同一个 var 在不同的生命周期下会有不同的 reg, 但是在所有生命周期下共享一个 stack_slot
- * 一旦溢出，则一定在该 stack 中
- * @param c
- * @return
- */
-static inline int64_t var_stack_slot(closure_t *c, lir_var_t *var) {
-    interval_t *i = interval_of(c, var);
-    assert(i);
-    assert(i->stack_slot);
-    assert(*i->stack_slot != 0);
-    return *i->stack_slot;
 }
 
 static inline lir_operand_t *lir_stack_offset(module_t *m, lir_operand_t *operand, int64_t offset) {

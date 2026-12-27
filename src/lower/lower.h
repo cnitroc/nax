@@ -20,11 +20,12 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
 
     asm_global_symbol_t *global_symbol = table_get(c->const_table, key);
     if (!global_symbol) {
+        arena_keep_begin(); // the assembler reads the symbol
         // the name is one of the closure for now, all that refer to the constant share the string
         global_symbol = NEW(asm_global_symbol_t);
         global_symbol->name = mallocz(CONST_NAME_CAP(c->module->label_prefix));
         strcpy(global_symbol->name, ident_with_count(c->module->label_prefix, "g", c->const_count));
-        global_symbol->const_key = key;
+        global_symbol->const_key = strdup(key);
         global_symbol->const_names = c->module->var_unique_count;
         global_symbol->const_strlen = imm->strlen;
         c->const_count++;
@@ -37,17 +38,18 @@ static inline void lower_imm_symbol(closure_t *c, lir_operand_t *imm_operand, li
         } else if (imm->kind == TYPE_FLOAT64) {
             global_symbol->size = type_kind_sizeof(imm->kind);
             global_symbol->alignment = type_kind_sizeof(imm->kind);
-            global_symbol->value = (uint8_t *) &imm->f64_value;
+            global_symbol->value = memcpy(mallocz(sizeof(double)), &imm->f64_value, sizeof(double));
         } else if (imm->kind == TYPE_FLOAT32) {
             global_symbol->size = type_kind_sizeof(imm->kind);
             global_symbol->alignment = type_kind_sizeof(imm->kind);
-            global_symbol->value = (uint8_t *) &imm->f32_value;
+            global_symbol->value = memcpy(mallocz(sizeof(float)), &imm->f32_value, sizeof(float));
         } else {
             assertf(false, "not support type %s", type_kind_str[imm->kind]);
         }
 
         slice_push(c->asm_symbols, global_symbol);
         table_set(c->const_table, key, global_symbol);
+        arena_keep_end();
     }
 
     lir_symbol_var_t *symbol_var = NEW(lir_symbol_var_t);

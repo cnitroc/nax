@@ -1,6 +1,7 @@
 #ifndef NAX_UTILS_ARENA_H
 #define NAX_UTILS_ARENA_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,6 +19,21 @@ typedef struct {
 } arena_t;
 
 extern _Thread_local arena_t arena_thread;
+
+/**
+ * The scratch of a thread, for work whose memory is not needed after it: between begin and end the allocations of the
+ * thread come from chunks that the next begin of the thread uses again, as each worker of the Go compiler keeps its
+ * ssa.Cache from one fn to the next. What must stay is allocated between arena_keep_begin and arena_keep_end. A block
+ * from before begin that grows in between moves into the scratch, so such a growth belongs in a keep too.
+ */
+void arena_scratch_begin(void);
+
+// keep: what was allocated stays after all, the next begin takes new chunks
+void arena_scratch_end(bool keep);
+
+// both may be used outside of the scratch, where they do nothing
+void arena_keep_begin(void);
+void arena_keep_end(void);
 
 // the size of the block is in the word before it, for realloc
 #define ARENA_HEADER 8

@@ -39,7 +39,6 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
     //    c->closure_var_table = table_new();
 
     c->stack_offset = 0;
-    c->stack_vars = slice_new();
     c->loop_count = 0;
     c->loop_ends = slice_new();
     c->loop_headers = slice_new();
@@ -76,16 +75,12 @@ static _Thread_local struct {
     uint32_t *var;
     uint32_t *at;
     uint32_t cap;
-    slice_t *vars;
 } op_names;
 
 void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool nops) {
     closure_t *c = x->c;
     x->ops = ops;
-    if (!op_names.vars) {
-        op_names.vars = slice_new();
-    }
-    slice_t *vars = op_names.vars;
+    slice_t *vars = slice_new();
     uint32_t names = 0;
     for (int i = 0; i < n; ++i) {
         if (dead && dead[i]) {
@@ -95,8 +90,10 @@ void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool
         bool params = ops[i]->code == LIR_OPCODE_FN_BEGIN;
         if (names + (uint32_t) vars->count > op_names.cap) {
             op_names.cap = (names + vars->count) * 2 + 1024;
+            arena_keep_begin();
             op_names.var = realloc(op_names.var, op_names.cap * sizeof(uint32_t));
             op_names.at = realloc(op_names.at, op_names.cap * sizeof(uint32_t));
+            arena_keep_end();
         }
         for (int k = 0; k < vars->count; ++k) {
             uint32_t id = lir_var_id(c, vars->take[k]);

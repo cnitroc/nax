@@ -1806,7 +1806,6 @@ void interval_spill_slot(closure_t *c, interval_t *i) {
     uint64_t size = type_value_size(i->var->type);
     assertf(size <= ZWORD && size > 0, "type %s size %d exception", type_format(i->var->type), size);
     *i->stack_slot = frame_slot_new(c, size, type_is_pointer_heap(i->var->type));
-    slice_push(c->stack_vars, i->var);
 }
 
 /**

@@ -201,20 +201,6 @@ static inline uint64_t collect_fndef_list(void *ctx) {
         assert(c->text_count > 0);
         f->size = c->text_count; // 至少要等所有等 module 都 assembly 完成才能计算出 text_count
 
-        // 按从 base ~ top 的入栈顺序写入
-        for (int i = 0; i < c->stack_vars->count; ++i) {
-            lir_var_t *var = c->stack_vars->take[i];
-            int64_t stack_slot = var_stack_slot(c, var);
-            assert(stack_slot < 0);
-            stack_slot = var_stack_slot(c, var) * -1;
-
-            log_trace(
-                    "[stack_vars.%s] var ident=%s, type=%s, size=%d, is_ptr=%d, bit_index=%ld, stack_slot=BP-%ld",
-                    c->linkident, var->ident, type_format(var->type), var->type.storage_size,
-                    type_is_pointer_heap(var->type),
-                    (stack_slot / POINTER_SIZE) - 1, stack_slot);
-        }
-
         if (BUILD_OS == OS_LINUX) {
             elf_context_t *elf_ctx = ctx;
             elf_put_rel_data(ctx, elf_ctx->data_fndef_section, rel_offset, c->linkident, STT_FUNC, 0);

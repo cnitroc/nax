@@ -44,7 +44,9 @@ static _Thread_local uint32_t info_spare_cap;
 
 static void info_grow(info_t *info, uint32_t id) {
     uint32_t cap = info->cap * 2 > id ? info->cap * 2 : id + 64;
+    arena_keep_begin(); // the thread keeps the array, see info_spare
     info->vars = realloc(info->vars, cap * sizeof(var_info_t));
+    arena_keep_end();
     memset(info->vars + info->cap, 0, (cap - info->cap) * sizeof(var_info_t));
     info->cap = cap;
 }
