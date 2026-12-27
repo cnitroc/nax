@@ -101,6 +101,7 @@ static void value_vars(lir_operand_t *operand, slice_t *out, bool address) {
 // one round over the function: the outputs of an op that reads an alias become aliases too
 static void alias_round(alias_t *alias) {
     closure_t *c = alias->c;
+    slice_t *inputs = slice_new();
     for (int b = 0; b < c->blocks->count; ++b) {
         basic_block_t *block = c->blocks->take[b];
         for (linked_node *node = linked_first(block->operations); node->value != NULL; node = node->succ) {
@@ -119,7 +120,7 @@ static void alias_round(alias_t *alias) {
                 continue;
             }
 
-            slice_t *inputs = slice_new();
+            inputs->count = 0;
             value_vars(op->first, inputs, op->code == LIR_OPCODE_LEA);
             value_vars(op->second, inputs, false);
             value_vars(op->addend, inputs, false);
@@ -142,11 +143,12 @@ static void alias_round(alias_t *alias) {
 
 // only lir_stack_alloc makes frame slots before allocate_walk, and an aggregate is only reached through its LEAs
 static void scan_slots(closure_t *c, merge_item_t *items) {
+    slice_t *operands = slice_new();
     for (int b = 0; b < c->blocks->count; ++b) {
         basic_block_t *block = c->blocks->take[b];
         for (linked_node *node = linked_first(block->operations); node->value != NULL; node = node->succ) {
             lir_op_t *op = node->value;
-            slice_t *operands = extract_all_operands(op, FLAG(LIR_OPERAND_STACK));
+            lir_op_operands(op, FLAG(LIR_OPERAND_STACK), operands);
             for (int i = 0; i < operands->count; ++i) {
                 lir_operand_t *operand = operands->take[i];
                 lir_stack_t *stack = operand->value;

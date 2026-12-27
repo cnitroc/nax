@@ -738,6 +738,7 @@ void interval_build(closure_t *c) {
     }
 
     lives_t lives_at = {.at = var_map_new(c)};
+    slice_t *operands = slice_new(); // of the op at hand
     var_map_t *has = var_map_new(c); // the last has_mark whose block had the var live in
     int has_mark = 0;
     // 倒序遍历顺序基本块基本块
@@ -797,7 +798,7 @@ void interval_build(closure_t *c) {
                 slice_t *phi_body = op->first->value;
                 for (int j = 0; j < phi_body->count; ++j) {
                     lir_var_t *var = phi_body->take[j];
-                    interval_t *hint_interval = operand_interval(c, operand_new(LIR_OPERAND_VAR, var));
+                    interval_t *hint_interval = interval_of(c, var);
                     assertf(hint_interval, "phi body var=%s not build interval", var->ident);
                     // 新定义的 phi interval 优先使用 phi body 中已经分配的寄存器，避免产生冗余的 mov
                     slice_push(def_interval->phi_hints, hint_interval);
@@ -841,11 +842,17 @@ void interval_build(closure_t *c) {
             // interval by output params, so it contain opcode phi
             // 可能存在变量定义却未使用的情况, 此时直接加 op->id, op->id_1 即可
             // ssa 完成后会拿一个 pass 进行不活跃的变量进行清除
-            slice_t *def_operands = extract_op_operands(op,
-                                                        FLAG(LIR_OPERAND_VAR) | FLAG(LIR_OPERAND_REG),
-                                                        FLAG(LIR_FLAG_DEF), false);
-            for (int j = 0; j < def_operands->count; ++j) {
-                lir_operand_t *operand = def_operands->take[j];
+            if (op->code == LIR_OPCODE_PHI) {
+                operands->count = 0;
+                slice_push(operands, op->output);
+            } else {
+                lir_op_operands(op, FLAG(LIR_OPERAND_VAR) | FLAG(LIR_OPERAND_REG), operands);
+            }
+            for (int j = 0; j < operands->count; ++j) {
+                lir_operand_t *operand = operands->take[j];
+                if (!lir_operand_flagged(operand, FLAG(LIR_FLAG_DEF))) {
+                    continue;
+                }
                 interval_t *interval = operand_interval(c, operand);
                 if (!interval) {
                     continue;
@@ -877,10 +884,11 @@ void interval_build(closure_t *c) {
                 continue;
             }
 
-            slice_t *use_operands = extract_op_operands(op, FLAG(LIR_OPERAND_VAR) | FLAG(LIR_OPERAND_REG),
-                                                        FLAG(LIR_FLAG_USE), false);
-            for (int j = 0; j < use_operands->count; ++j) {
-                lir_operand_t *operand = use_operands->take[j];
+            for (int j = 0; j < operands->count; ++j) {
+                lir_operand_t *operand = operands->take[j];
+                if (!lir_operand_flagged(operand, FLAG(LIR_FLAG_USE))) {
+                    continue;
+                }
                 interval_t *interval = operand_interval(c, operand);
                 if (!interval) { // 某些 fixed interval 无法构建 interval, 比如 ah 寄存器
                     continue;
@@ -1007,33 +1015,47 @@ static linked_node *walk_range_at(interval_t *i, int position) {
     return node;
 }
 
-// interval_covered(i, position, false) for allocate_walk, whose positions only grow
-bool interval_covered_walk(interval_t *i, int position) {
-    if (i->ranges->count == 0 || position >= i->last_range->to || position < i->first_range->from) {
+/**
+ * Whether i covers position, for allocate_walk, whose positions only grow. next is the first position where that is
+ * not so any more: the end of the range that covers it, or the start of the next one, 0 when i ends before position
+ */
+bool interval_covered_walk(interval_t *i, int position, int *next) {
+    linked_node *node = walk_range_at(i, position);
+    interval_range_t *range = node->value;
+    if (!range) {
+        *next = 0;
         return false;
     }
-    linked_node *node = walk_range_at(i, position);
-    return node->value && ((interval_range_t *) node->value)->from <= position;
+    bool covered = range->from <= position;
+    *next = covered ? range->to : range->from;
+    return covered;
 }
 
-// the index of the block whose label is at position, -1 for none: label ids grow with the block order
-static int block_at_label(closure_t *c, int position) {
-    int low = 0;
-    int high = c->blocks->count - 1;
-    while (low <= high) {
-        int mid = low + (high - low) / 2;
-        basic_block_t *b = c->blocks->take[mid];
-        int id = OP(linked_first(b->operations))->id;
-        if (id == position) {
-            return mid;
-        }
-        if (id < position) {
-            low = mid + 1;
-        } else {
-            high = mid - 1;
+/**
+ * How far a register is free that is taken at position again. The label of a block is no place for a move: free up to
+ * the moves before the branch of the block before it
+ */
+int interval_free_until(closure_t *c, int position) {
+    assert(position > 0);
+    if (!c->label_blocks) {
+        int blocks = c->blocks->count;
+        c->label_blocks_count = OP(linked_first(((basic_block_t *) c->blocks->take[blocks - 1])->operations))->id + 1;
+        c->label_blocks = mallocz(sizeof(int) * c->label_blocks_count);
+        for (int i = 0; i < blocks; ++i) {
+            basic_block_t *b = c->blocks->take[i];
+            c->label_blocks[OP(linked_first(b->operations))->id] = i;
         }
     }
-    return -1;
+    int label_block = position < c->label_blocks_count ? c->label_blocks[position] : 0;
+    if (label_block == 0) {
+        return position;
+    }
+    basic_block_t *b = c->blocks->take[label_block - 1];
+    if (b->succs->count == 1) {
+        return OP(b->last_op)->id - 1; // 插入在 branch 之前即可
+    }
+    assert(b->succs->count == 2); // 存在两个 branch 语句，所以需要 - 3
+    return OP(b->last_op)->id - 3;
 }
 
 bool interval_covered(interval_t *i, int position, bool is_input) {
@@ -1200,20 +1222,7 @@ END:
     // result 位于 label 时，这是一个不可用位置，所以增加其覆盖范围。便于更加正确的计算 reg 的生命周期
     // 计算交集的时候刻意避免了 before = label 的位置
     // 在 before 之前找到一个合适的位置进行溢出。这里直接向前推断到
-    int label_block = block_at_label(c, result);
-    if (label_block >= 0) {
-        assert(label_block > 0);
-        basic_block_t *b = c->blocks->take[label_block - 1];
-
-        if (b->succs->count == 1) {
-            return OP(b->last_op)->id - 1; // 插入在 branch 之前即可
-        } else {
-            assert(b->succs->count == 2); // 存在两个 branch 语句，所以需要 - 3
-            return OP(b->last_op)->id - 3;
-        }
-    }
-
-    return result;
+    return interval_free_until(c, result);
 }
 
 /**
@@ -1845,7 +1854,17 @@ use_pos_t *interval_must_stack_pos(interval_t *i) {
 void resolve_data_flow(closure_t *c) {
     var_map_t *seen = var_map_new(c); // the last edge that had the var in live_in
     var_map_t *used = var_map_new(c); // the last edge whose first op reads the var
+    var_map_t *moves = var_map_new(c); // the interval of a var that is not in one place all its life
+    for (int i = 0; i < c->var_defs->count; ++i) {
+        lir_var_t *var = c->var_defs->take[i];
+        interval_t *interval = interval_of(c, var);
+        if (!linked_empty(interval->children) || (!interval->assigned && !interval->spilled)) {
+            var_map_set(moves, var, interval);
+        }
+    }
     intptr_t edge = 0;
+    slice_t *live_in = slice_new();
+    slice_t *vars = slice_new();
     SLICE_FOR(c->blocks) {
         basic_block_t *from = SLICE_VALUE(c->blocks);
         for (int i = 0; i < from->succs->count; ++i) {
@@ -1859,19 +1878,20 @@ void resolve_data_flow(closure_t *c) {
             };
 
             edge++;
-            slice_t *live_in = slice_new();
+            live_in->count = 0;
             slice_t *lists[2] = {to->ssa_live_in, to->alloc_live_in};
             for (int k = 0; k < 2; ++k) {
                 for (int j = 0; j < lists[k]->count; ++j) {
                     lir_var_t *var = lists[k]->take[j];
-                    if (var_map_count(seen, var) != edge) {
+                    // phi 导致原始 live_in 存在未命名的 interval, 直接跳过就行
+                    if (var_map_get(moves, var) && var_map_count(seen, var) != edge) {
                         var_map_set(seen, var, (void *) edge);
                         slice_push(live_in, var);
                     }
                 }
             }
 
-            slice_t *vars = extract_var_operands(to->first_op->value, LIR_FLAG_USE | LIR_FLAG_DEF);
+            lir_op_vars(to->first_op->value, LIR_FLAG_USE | LIR_FLAG_DEF, vars);
             for (int k = 0; k < vars->count; ++k) {
                 lir_var_t *var = vars->take[k];
                 if (var->flag & FLAG(LIR_FLAG_USE)) {
@@ -1885,16 +1905,7 @@ void resolve_data_flow(closure_t *c) {
             // 所以这里的 var 对应的 interval 可以无法找到和 form 对应的 interval, 只是直接跳过即可
             for (int j = 0; j < live_in->count; ++j) {
                 lir_var_t *var = live_in->take[j];
-                interval_t *parent_interval = interval_of(c, var);
-
-                // phi 导致原始 live_in 存在未命名的 interval, 直接跳过就行
-                if (!parent_interval) {
-                    continue;
-                }
-                // in one place all its life
-                if (linked_empty(parent_interval->children) && (parent_interval->assigned || parent_interval->spilled)) {
-                    continue;
-                }
+                interval_t *parent_interval = var_map_get(moves, var);
 
                 // 判断是否在 form->to edge 最终的 interval, from->last_op 总是 BAL 指令  TODO 是否需要 last_op + 1?
                 interval_t *from_interval = _interval_child_at(parent_interval, OP(from->last_op)->id + 1, false);
@@ -2370,7 +2381,26 @@ typedef struct {
     closure_t *c;
     var_map_t *index_of; // 1 + bit of the var, for a var with a frame slot
     int words;
+    slice_t *operands; // of the op at hand
 } spill_vars_t;
+
+// which slots hold the value of their var at the end of a run of ops: those of set, and those of keep that did at its
+// start
+typedef struct {
+    uint64_t *set;
+    uint64_t *keep;
+} spill_state_t;
+
+static void spill_state_put(spill_state_t s, int bit, bool holds) {
+    uint64_t mask = 1ULL << (bit % 64);
+    if (holds) {
+        s.set[bit / 64] |= mask;
+        s.keep[bit / 64] |= mask;
+    } else {
+        s.set[bit / 64] &= ~mask;
+        s.keep[bit / 64] &= ~mask;
+    }
+}
 
 static int spill_var_bit(spill_vars_t *v, interval_t *parent) {
     if (!parent || !parent->var) {
@@ -2390,41 +2420,41 @@ static bool spill_operand_on_stack(interval_t *parent, lir_op_t *op, lir_operand
 
 /**
  * What op does to the frame slots: a var holds one value from its definition on, so its slot holds it from the first
- * store after the definition until it is defined again. A store to a slot that holds the value already is redundant,
- * with remove it reports such a store instead of applying it
+ * store after the definition until it is defined again. A store of the value in a slot that holds it for sure is
+ * redundant: true. stores counts the ones that may be
  */
-static bool spill_slot_effect(spill_vars_t *v, lir_op_t *op, uint64_t *state, bool remove) {
+static bool spill_slot_effect(spill_vars_t *v, lir_op_t *op, spill_state_t state, int *stores) {
     if (op->move_to) {
         int bit = spill_var_bit(v, op->move_to);
         if (bit < 0) {
             return false;
         }
-        uint64_t mask = 1ULL << (bit % 64);
         bool dst_stack = spill_operand_on_stack(op->move_to, op, op->output);
         if (op->move_from == op->move_to) {
             // a copy of one value between its parts: a store when it goes from a register to the slot
             if (dst_stack && !spill_operand_on_stack(op->move_from, op, op->first)) {
-                if (state[bit / 64] & mask) {
-                    return remove;
+                *stores += 1;
+                if (state.set[bit / 64] >> (bit % 64) & 1) {
+                    return true;
                 }
-                state[bit / 64] |= mask;
+                spill_state_put(state, bit, true);
             }
             return false;
         }
 
         // a phi var gets its value
-        state[bit / 64] &= ~mask;
-        if (dst_stack) {
-            state[bit / 64] |= mask;
-        }
+        spill_state_put(state, bit, dst_stack);
         return false;
     }
 
     // a new value of a var, in the slot when the var is written there
-    slice_t *defs = extract_op_operands(op, FLAG(LIR_OPERAND_VAR), FLAG(LIR_FLAG_DEF), false);
-    for (int i = 0; i < defs->count; ++i) {
-        lir_operand_t *operand = defs->take[i];
+    lir_op_operands(op, FLAG(LIR_OPERAND_VAR), v->operands);
+    for (int i = 0; i < v->operands->count; ++i) {
+        lir_operand_t *operand = v->operands->take[i];
         lir_var_t *var = operand->value;
+        if (!(var->flag & FLAG(LIR_FLAG_DEF))) {
+            continue;
+        }
         interval_t *parent = interval_of(v->c, var);
         if (parent && parent->parent) {
             parent = parent->parent;
@@ -2433,11 +2463,7 @@ static bool spill_slot_effect(spill_vars_t *v, lir_op_t *op, uint64_t *state, bo
         if (bit < 0) {
             continue;
         }
-        uint64_t mask = 1ULL << (bit % 64);
-        state[bit / 64] &= ~mask;
-        if (spill_operand_on_stack(parent, op, operand)) {
-            state[bit / 64] |= mask;
-        }
+        spill_state_put(state, bit, spill_operand_on_stack(parent, op, operand));
     }
     return false;
 }
@@ -2447,7 +2473,7 @@ static bool spill_slot_effect(spill_vars_t *v, lir_op_t *op, uint64_t *state, bo
  * reloaded across a loop or around a call is stored once after its definition, not at every split
  */
 void remove_redundant_spill_stores(closure_t *c) {
-    spill_vars_t v = {.c = c, .index_of = var_map_new(c), .words = 0};
+    spill_vars_t v = {.c = c, .index_of = var_map_new(c), .words = 0, .operands = slice_new()};
     int count = 0;
     for (int i = 0; i < c->var_defs->count; ++i) {
         lir_var_t *var = c->var_defs->take[i];
@@ -2466,12 +2492,21 @@ void remove_redundant_spill_stores(closure_t *c) {
     uint64_t *in = mallocz(sizeof(uint64_t) * v.words * n);
     uint64_t *out = mallocz(sizeof(uint64_t) * v.words * n);
     uint64_t *state = mallocz(sizeof(uint64_t) * v.words);
+    uint64_t *set = mallocz(sizeof(uint64_t) * v.words * n); // what each block does, see spill_state_t
+    uint64_t *keep = mallocz(sizeof(uint64_t) * v.words * n);
+    int *stores = mallocz(sizeof(int) * n);
 
     // a slot holds its value where it does on every path, so all but the entry start full and narrow
     for (int b = 0; b < n; ++b) {
-        assert(((basic_block_t *) c->blocks->take[b])->id == b);
+        basic_block_t *block = c->blocks->take[b];
+        assert(block->id == b);
         if (b > 0) {
             memset(out + b * v.words, 0xff, sizeof(uint64_t) * v.words);
+        }
+        spill_state_t s = {set + b * v.words, keep + b * v.words};
+        memset(s.keep, 0xff, sizeof(uint64_t) * v.words);
+        LINKED_FOR(block->operations) {
+            spill_slot_effect(&v, LINKED_VALUE(), s, &stores[b]);
         }
     }
 
@@ -2493,24 +2528,25 @@ void remove_redundant_spill_stores(closure_t *c) {
                 }
             }
 
-            memcpy(state, block_in, sizeof(uint64_t) * v.words);
-            LINKED_FOR(block->operations) {
-                spill_slot_effect(&v, LINKED_VALUE(), state, false);
-            }
-            if (memcmp(state, out + b * v.words, sizeof(uint64_t) * v.words) != 0) {
-                memcpy(out + b * v.words, state, sizeof(uint64_t) * v.words);
-                changed = true;
+            uint64_t *block_out = out + b * v.words;
+            for (int w = 0; w < v.words; ++w) {
+                uint64_t now = set[b * v.words + w] | (block_in[w] & keep[b * v.words + w]);
+                changed |= now != block_out[w];
+                block_out[w] = now;
             }
         }
     }
 
     for (int b = 0; b < n; ++b) {
         basic_block_t *block = c->blocks->take[b];
+        if (stores[b] == 0) {
+            continue;
+        }
         memcpy(state, in + b * v.words, sizeof(uint64_t) * v.words);
         linked_node *current = linked_first(block->operations);
         while (current->value != NULL) {
             linked_node *next = current->succ;
-            if (spill_slot_effect(&v, current->value, state, true)) {
+            if (spill_slot_effect(&v, current->value, (spill_state_t) {state, keep}, &stores[b])) {
                 if (block->first_op == current) {
                     block->first_op = next;
                 }
@@ -2523,6 +2559,9 @@ void remove_redundant_spill_stores(closure_t *c) {
     free(in);
     free(out);
     free(state);
+    free(set);
+    free(keep);
+    free(stores);
 }
 
 /**
@@ -2530,18 +2569,19 @@ void remove_redundant_spill_stores(closure_t *c) {
  * @param c
  */
 void replace_virtual_register(closure_t *c) {
+    slice_t *operands = slice_new();
     for (int i = 0; i < c->blocks->count; ++i) {
         basic_block_t *block = c->blocks->take[i];
         linked_node *current = block->first_op;
         while (current->value != NULL) {
             lir_op_t *op = current->value;
-            slice_t *var_operands = extract_op_operands(op, FLAG(LIR_OPERAND_VAR),
-                                                        FLAG(LIR_FLAG_DEF) | FLAG(LIR_FLAG_USE),
-                                                        false);
-
-            for (int j = 0; j < var_operands->count; ++j) {
-                lir_operand_t *operand = var_operands->take[j];
+            lir_op_operands(op, FLAG(LIR_OPERAND_VAR), operands);
+            for (int j = 0; j < operands->count; ++j) {
+                lir_operand_t *operand = operands->take[j];
                 lir_var_t *var = operand->value;
+                if (!(var->flag & (FLAG(LIR_FLAG_DEF) | FLAG(LIR_FLAG_USE)))) {
+                    continue;
+                }
                 interval_t *parent = interval_of(c, var);
                 if (parent->parent) {
                     parent = parent->parent;

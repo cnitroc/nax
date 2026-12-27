@@ -76,7 +76,9 @@ bool interval_expired(interval_t *i, int position, bool is_input);
  */
 bool interval_covered(interval_t *i, int position, bool is_input);
 
-bool interval_covered_walk(interval_t *i, int position);
+bool interval_covered_walk(interval_t *i, int position, int *next);
+
+int interval_free_until(closure_t *c, int position);
 
 /**
  * 寻找 current 和 select 的第一个相交点
