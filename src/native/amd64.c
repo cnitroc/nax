@@ -563,6 +563,16 @@ static slice_t *amd64_native_div(closure_t *c, lir_op_t *op) {
     return operations;
 }
 
+// the lower put first in rax and takes the output from rdx
+static slice_t *amd64_native_mulh(closure_t *c, lir_op_t *op) {
+    slice_t *operations = slice_new();
+    assertf(op->output->assert_type == LIR_OPERAND_REG && ((reg_t *) op->output->value)->index == rdx->index,
+            "mulh op output reg must rdx");
+    amd64_asm_operand_t *second = lir_operand_trans_amd64(c, op, op->second);
+    slice_push(operations, AMD64_INST(op->code == LIR_OPCODE_UMULH ? "mul" : "imul", second));
+    return operations;
+}
+
 /**
  * 经过 lower, 这里处理简单乘法 (只需低位结果):
  * 1. 如果是浮点数, 使用 fmul
@@ -1895,6 +1905,8 @@ amd64_native_fn amd64_native_table[] = {
     [LIR_OPCODE_UDIV] = amd64_native_div,
     [LIR_OPCODE_SDIV] = amd64_native_div,
     [LIR_OPCODE_MUL] = amd64_native_mul,
+    [LIR_OPCODE_UMULH] = amd64_native_mulh,
+    [LIR_OPCODE_SMULH] = amd64_native_mulh,
     // 逻辑相关运算符
     [LIR_OPCODE_SGT] = amd64_native_scc,
     [LIR_OPCODE_SGE] = amd64_native_scc,

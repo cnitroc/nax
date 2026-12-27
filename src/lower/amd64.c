@@ -265,6 +265,16 @@ static linked_t *amd64_lower_factor(closure_t *c, lir_op_t *op) {
         op->second = amd64_convert_first_to_temp(c, list, op->second);
     }
 
+    // rax * second -> rdx:rax
+    if (op->code == LIR_OPCODE_UMULH || op->code == LIR_OPCODE_SMULH) {
+        lir_operand_t *low = lir_reg_operand(rax->index, output_type);
+        lir_operand_t *high = lir_reg_operand(rdx->index, output_type);
+        linked_push(list, lir_op_move(low, op->first));
+        linked_push(list, lir_op_new(op->code, low, op->second, high));
+        linked_push(list, lir_op_move(op->output, high));
+        return list;
+    }
+
     lir_opcode_t op_code = op->code;
     if (op->code == LIR_OPCODE_UREM) {
         op_code = LIR_OPCODE_UDIV; // rem 也是基于 div 计算得到的

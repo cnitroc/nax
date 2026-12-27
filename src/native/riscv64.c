@@ -414,6 +414,15 @@ static slice_t *riscv64_native_sub(closure_t *c, lir_op_t *op) {
 /**
  * 实现乘法指令
  */
+static slice_t *riscv64_native_mulh(closure_t *c, lir_op_t *op) {
+    slice_t *operations = slice_new();
+    riscv64_asm_operand_t *left = lir_operand_trans_riscv64(c, op, op->first, operations);
+    riscv64_asm_operand_t *right = lir_operand_trans_riscv64(c, op, op->second, operations);
+    riscv64_asm_operand_t *result = lir_operand_trans_riscv64(c, op, op->output, operations);
+    slice_push(operations, RISCV64_INST(op->code == LIR_OPCODE_UMULH ? RV_MULHU : RV_MULH, result, left, right));
+    return operations;
+}
+
 static slice_t *riscv64_native_mul(closure_t *c, lir_op_t *op) {
     slice_t *operations = slice_new();
 
@@ -1634,6 +1643,8 @@ static riscv64_native_fn riscv64_native_table[] = {
         [LIR_OPCODE_UDIV] = riscv64_native_div,
         [LIR_OPCODE_SDIV] = riscv64_native_div,
         [LIR_OPCODE_MUL] = riscv64_native_mul,
+        [LIR_OPCODE_UMULH] = riscv64_native_mulh,
+        [LIR_OPCODE_SMULH] = riscv64_native_mulh,
         [LIR_OPCODE_UREM] = riscv64_native_rem,
         [LIR_OPCODE_SREM] = riscv64_native_rem,
 

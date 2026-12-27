@@ -174,6 +174,8 @@ static linked_t *riscv64_lower_ternary(closure_t *c, lir_op_t *op) {
 
     // RISC-V对这些指令要求两个操作数都在寄存器中
     if (op->code == LIR_OPCODE_MUL ||
+        op->code == LIR_OPCODE_UMULH ||
+        op->code == LIR_OPCODE_SMULH ||
         op->code == LIR_OPCODE_UDIV ||
         op->code == LIR_OPCODE_UREM ||
         op->code == LIR_OPCODE_SDIV ||

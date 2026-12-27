@@ -1636,6 +1636,8 @@ static inline bool lir_op_ternary(lir_op_t *op) {
            op->code == LIR_OPCODE_UREM ||
            op->code == LIR_OPCODE_SDIV ||
            op->code == LIR_OPCODE_SREM ||
+           op->code == LIR_OPCODE_UMULH ||
+           op->code == LIR_OPCODE_SMULH ||
            op->code == LIR_OPCODE_USHR ||
            op->code == LIR_OPCODE_USHL ||
            op->code == LIR_OPCODE_SSHR ||
@@ -1680,6 +1682,8 @@ static inline bool lir_can_mov_eliminable(lir_opcode_t code) {
            code == LIR_OPCODE_SDIV ||
            code == LIR_OPCODE_UREM ||
            code == LIR_OPCODE_SREM ||
+           code == LIR_OPCODE_UMULH ||
+           code == LIR_OPCODE_SMULH ||
            code == LIR_OPCODE_NEG ||
            code == LIR_OPCODE_SSHR ||
            code == LIR_OPCODE_USHR ||
@@ -1718,7 +1722,9 @@ static inline bool lir_op_factor(lir_op_t *op) {
            op->code == LIR_OPCODE_MUL ||
            op->code == LIR_OPCODE_UREM ||
            op->code == LIR_OPCODE_SDIV ||
-           op->code == LIR_OPCODE_SREM;
+           op->code == LIR_OPCODE_SREM ||
+           op->code == LIR_OPCODE_UMULH ||
+           op->code == LIR_OPCODE_SMULH;
 }
 
 static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, flag_t vr_flag, bool extract_value) {

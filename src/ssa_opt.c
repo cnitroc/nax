@@ -880,10 +880,101 @@ static bool div_var(lir_operand_t *o) {
     return size == 8 || (size == 4 && BUILD_ARCH != ARCH_RISCV64);
 }
 
+static lir_operand_t *insert_as(info_t *info, basic_block_t *block, linked_node *node, lir_opcode_t code,
+                                lir_operand_t *first, lir_operand_t *second, type_kind k) {
+    lir_operand_t *out = temp_var_operand_with_alloc(info->c->module, type_kind_new(k));
+    linked_insert_before(block->operations, node, lir_op_new(code, first, second, out));
+    return lir_reset_operand(out, LIR_FLAG_FIRST);
+}
+
 /**
- * A divide or a remainder of a 64 or 32 bit integer by a power of two k is shifts and masks, as compilers make it: an
- * x86 idiv takes tens of cycles. Unsigned, the quotient is a shift and the remainder the low bits. Signed, the quotient
+ * The least m = floor(2^p / d) + 1 of 64 bits with floor(n * m / 2^p) = floor(n / d) for every n of `bits` bits, p from
+ * `from` on, 0 when there is none. That holds when m * d is at most 2^(p - bits) over 2^p (Hacker's Delight, 10-9)
+ */
+static uint64_t div_magic(uint64_t d, int bits, int from, int *p) {
+    for (int s = 0; s < 64 && from + s < 128; ++s) {
+        unsigned __int128 q = (~(unsigned __int128) 0 >> (128 - (from + s))) / d + 1; // d is no power of two
+        if (q >> 64) {
+            return 0;
+        }
+        // m * d - 2^p, in 1..d
+        uint64_t over = (uint64_t) (q * d - ((unsigned __int128) 1 << (from + s)));
+        int room = from + s - bits;
+        if (room >= 64 || (room >= 0 && over <= (uint64_t) 1 << room)) {
+            *p = from + s;
+            return (uint64_t) q;
+        }
+    }
+    return 0;
+}
+
+// n / d in front of node, n a var of 64 bits that holds an integer of `bits` bits
+static lir_operand_t *insert_div(info_t *info, basic_block_t *block, linked_node *node, lir_operand_t *n, uint64_t d,
+                                 int bits, bool sign) {
+#define INSERT(code, a, b) insert_op(info, block, node, code, a, b)
+    type_kind k = lir_operand_type(n).map_imm_kind;
+    int p = 0;
+    if ((d & (d - 1)) == 0) {
+        int shift = __builtin_ctzll(d);
+        if (sign) {
+            // d - 1 when n < 0, else 0: the sign spread over the word, its low bits
+            lir_operand_t *bias = INSERT(LIR_OPCODE_USHR, INSERT(LIR_OPCODE_SSHR, n, int_operand(63)), int_operand(64 - shift));
+            return INSERT(LIR_OPCODE_SSHR, INSERT(LIR_OPCODE_ADD, n, bias), int_operand(shift));
+        }
+        return INSERT(LIR_OPCODE_USHR, n, int_operand(shift));
+    }
+    if (sign) {
+        // |n| has a bit less; the quotient of n < 0 is rounded down, one more is the one rounded to zero
+        lir_operand_t *q;
+        uint64_t m = bits < 64 ? div_magic(d, bits - 1, bits, &p) : 0;
+        if (m && !(m >> bits)) {
+            q = INSERT(LIR_OPCODE_MUL, n, integer_operand((int64_t) m, k));
+            q = INSERT(LIR_OPCODE_SSHR, q, int_operand(p));
+        } else {
+            m = div_magic(d, bits - 1, 64, &p);
+            assert(m);
+            q = insert_as(info, block, node, LIR_OPCODE_SMULH, integer_operand((int64_t) m, k), n, k);
+            if (m >> 63) {
+                q = INSERT(LIR_OPCODE_ADD, q, n); // m was taken as m - 2^64
+            }
+            if (p > 64) {
+                q = INSERT(LIR_OPCODE_SSHR, q, int_operand(p - 64));
+            }
+        }
+        return INSERT(LIR_OPCODE_ADD, q, INSERT(LIR_OPCODE_USHR, n, int_operand(63)));
+    }
+    if (bits < 64) {
+        uint64_t m = div_magic(d, bits, bits, &p);
+        if (m && bits + 64 - __builtin_clzll(m) <= 64) {
+            return INSERT(LIR_OPCODE_USHR, INSERT(LIR_OPCODE_MUL, n, integer_operand((int64_t) m, k)), int_operand(p));
+        }
+    }
+    uint64_t m = div_magic(d, bits, 64, &p);
+    if (!m && (d & 1) == 0) {
+        int even = __builtin_ctzll(d);
+        n = INSERT(LIR_OPCODE_USHR, n, int_operand(even));
+        m = div_magic(d >> even, bits - even, 64, &p);
+        assert(m);
+    }
+    if (m) {
+        lir_operand_t *q = insert_as(info, block, node, LIR_OPCODE_UMULH, integer_operand((int64_t) m, k), n, k);
+        return p > 64 ? INSERT(LIR_OPCODE_USHR, q, int_operand(p - 64)) : q;
+    }
+    // m has 65 bits: with q = n * (m - 2^64) / 2^64, n * m / 2^p is (q + n) / 2^(p - 64), a sum of 65 bits
+    int s = 64 - __builtin_clzll(d);
+    m = (uint64_t) ((((unsigned __int128) 1 << 64) << s) / d) + 1;
+    lir_operand_t *q = insert_as(info, block, node, LIR_OPCODE_UMULH, integer_operand((int64_t) m, k), n, k);
+    lir_operand_t *half = INSERT(LIR_OPCODE_USHR, INSERT(LIR_OPCODE_SUB, n, q), int_operand(1));
+    return INSERT(LIR_OPCODE_USHR, INSERT(LIR_OPCODE_ADD, half, q), int_operand(s - 1));
+#undef INSERT
+}
+
+/**
+ * A divide or a remainder of an integer by a constant, as compilers make it: an x86 idiv takes tens of cycles. By a power
+ * of two it is shifts and masks. Unsigned, the quotient is a shift and the remainder the low bits. Signed, the quotient
  * rounds toward zero: x + (k - 1 when x < 0) shifted right; the remainder is x less that sum with its low bits cleared.
+ * By another constant it is a multiply by 2^p / d and a shift (Granlund and Montgomery), and the remainder x less the
+ * quotient times d; both of one x take one multiply. Integers of less than 64 bits are computed in words.
  */
 static bool reduce_divs(info_t *info) {
     bool changed = false;
@@ -897,18 +988,43 @@ static bool reduce_divs(info_t *info) {
                 continue;
             }
             int64_t v = 0;
-            // the masks are 32 bit immediates
-            if (!div_var(op->output) || !div_var(op->first) || !known_int(info, op->second, &v) || v < 2 ||
-                (v & (v - 1)) != 0) {
+            type_kind k = op->output ? lir_operand_type(op->output).map_imm_kind : TYPE_UNKNOWN;
+            int bits = is_integer(k) ? (int) type_kind_sizeof(k) * 8 : 0;
+            if (bits == 0 || !word_var(op->output, bits / 8) || !word_var(op->first, bits / 8) ||
+                !known_int(info, op->second, &v) || v < 2) {
                 continue;
             }
-            type_kind k = lir_operand_type(op->output).map_imm_kind;
-            int bits = type_kind_sizeof(k) * 8;
-            if (v > ((int64_t) 1 << 31)) {
+            bool sign = op->code == LIR_OPCODE_SDIV || op->code == LIR_OPCODE_SREM;
+            bool rem = op->code == LIR_OPCODE_UREM || op->code == LIR_OPCODE_SREM;
+            if (bits < 64 && v >> (sign ? bits - 1 : bits)) {
+                continue;
+            }
+            lir_operand_t *x = op->first;
+            // the masks are 32 bit immediates
+            if ((v & (v - 1)) != 0 || v > ((int64_t) 1 << 31) || !div_var(op->first)) {
+                type_kind word = sign ? TYPE_INT64 : TYPE_UINT64;
+                if (bits < 64) {
+                    x = insert_as(info, block, node, sign ? LIR_OPCODE_SEXT : LIR_OPCODE_UEXT, x, NULL, word);
+                }
+                lir_operand_t *q = insert_div(info, block, node, x, (uint64_t) v, bits, sign);
+                if (rem) {
+                    lir_operand_t *whole = insert_op(info, block, node, LIR_OPCODE_MUL, q, integer_operand(v, word));
+                    op->code = LIR_OPCODE_SUB;
+                    op->first = lir_reset_operand(x, LIR_FLAG_FIRST);
+                    op->second = lir_reset_operand(whole, LIR_FLAG_SECOND);
+                    if (bits < 64) {
+                        q = insert_op(info, block, node, LIR_OPCODE_SUB, op->first, op->second);
+                    }
+                }
+                if (bits < 64 || !rem) {
+                    op->code = bits < 64 ? LIR_OPCODE_TRUNC : LIR_OPCODE_MOVE;
+                    op->first = lir_reset_operand(q, LIR_FLAG_FIRST);
+                    op->second = NULL;
+                }
+                changed = true;
                 continue;
             }
             int shift = __builtin_ctzll((uint64_t) v);
-            lir_operand_t *x = op->first;
             if (op->code == LIR_OPCODE_UDIV) {
                 op->code = LIR_OPCODE_USHR;
                 op->second = lir_reset_operand(int_operand(shift), LIR_FLAG_SECOND);
@@ -998,6 +1114,8 @@ static bool computes(lir_opcode_t code) {
         case LIR_OPCODE_ADD:
         case LIR_OPCODE_SUB:
         case LIR_OPCODE_MUL:
+        case LIR_OPCODE_UMULH:
+        case LIR_OPCODE_SMULH:
         case LIR_OPCODE_AND:
         case LIR_OPCODE_OR:
         case LIR_OPCODE_XOR:

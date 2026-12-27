@@ -446,6 +446,8 @@ typedef enum {
     LIR_OPCODE_SDIV, // 有符号除法
     LIR_OPCODE_UREM, // remainder
     LIR_OPCODE_SREM, // 有符号 REM
+    LIR_OPCODE_UMULH, // the high 64 bits of the product of two u64
+    LIR_OPCODE_SMULH, // and of two i64
     LIR_OPCODE_NEG, // -取负数
 
     // int 类型转换
