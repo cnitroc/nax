@@ -1653,14 +1653,9 @@ static slice_t *build_modules(toml_table_t *package_conf) {
         macro_expand(modules->take[i], module_table);
     }
 
-    // modules contains, 倒叙遍历处理依赖关系
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-
-        // analyzer => ast_fndefs(global)
-        // analyzer 前需要将 global symbol 注册完成，否则在 infer 时找不到相关的符号
-        analyzer(m);
-    }
+    // analyzer => ast_fndefs(global)
+    // analyzer 前需要将 global symbol 注册完成，否则在 infer 时找不到相关的符号
+    analyzer(modules);
 
     // 查找 main 函数
     ast_fndef_t *main_fndef = NULL;

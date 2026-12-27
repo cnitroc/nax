@@ -240,6 +240,7 @@ static void module_register_decl(module_t *m, source_file_t *sf, ast_stmt_t *stm
     if (stmt->assert_type == AST_STMT_CONSTDEF) {
         ast_constdef_stmt_t *const_def = stmt->value;
         const_def->ident = ident_with_prefix(m->ident, const_def->ident);
+        const_def->source = m->current_source;
         symbol_t *s = symbol_table_set_module(const_def->ident, SYMBOL_CONST, const_def, m, const_def->is_pub);
         ANALYZER_ASSERTF(s, "ident '%s' redeclared", const_def->ident);
         return;

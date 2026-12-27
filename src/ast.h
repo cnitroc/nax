@@ -474,6 +474,7 @@ typedef struct {
     ast_expr_t *right;
     bool processing;
     bool is_pub; // module 外可见, 默认 false
+    source_file_t *source; // the file that declares a global const, NULL for a local one
 } ast_constdef_stmt_t;
 
 // `errdef NAME 'message'` registers a named error, an errset, that is public to every importer. Its

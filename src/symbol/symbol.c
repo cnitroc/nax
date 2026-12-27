@@ -11,7 +11,8 @@ slice_t *symbol_var_list;
 /**
  * The table of the symbols, with open addressing like utils/table.h. The passes that run on all cores look up far more
  * symbols than they enter, so a lookup takes no lock: a slot is published by its symbol, and a table that is full is
- * replaced by a larger copy while the readers go on in the old one. symbol_lock is held to enter a symbol.
+ * replaced by a larger copy while the readers go on in the old one. To enter a symbol takes a lock. The symbols are spread
+ * over many tables by their hash, so that two threads seldom want the same lock.
  */
 typedef struct {
     const char *key;
@@ -26,8 +27,20 @@ typedef struct {
     symbol_slot_t *slots;
 } symbol_map_t;
 
-static _Atomic(symbol_map_t *) symbol_map;
-static atomic_flag symbol_lock = ATOMIC_FLAG_INIT;
+#define SYMBOL_SHARD_BITS 6
+
+// a lock is not in the cache line of another
+typedef struct {
+    _Alignas(128) _Atomic(symbol_map_t *) map;
+    atomic_flag lock;
+} symbol_shard_t;
+
+static symbol_shard_t symbol_shards[1 << SYMBOL_SHARD_BITS];
+
+// the slots of a map go by the low bits
+static symbol_shard_t *symbol_shard(uint32_t hash) {
+    return &symbol_shards[hash >> (32 - SYMBOL_SHARD_BITS)];
+}
 
 static symbol_map_t *symbol_map_new(uint32_t capacity) {
     symbol_map_t *map = NEW(symbol_map_t);
@@ -54,9 +67,10 @@ static symbol_slot_t *symbol_slot(symbol_map_t *map, const char *key, uint32_t h
 
 static symbol_t *symbol_map_get(const char *ident) {
     size_t len = strlen(ident);
-    symbol_map_t *map = atomic_load_explicit(&symbol_map, memory_order_acquire);
+    uint32_t hash = table_hash(ident, len);
+    symbol_map_t *map = atomic_load_explicit(&symbol_shard(hash)->map, memory_order_acquire);
     symbol_t *symbol;
-    symbol_slot(map, ident, table_hash(ident, len), (uint32_t) len, &symbol);
+    symbol_slot(map, ident, hash, (uint32_t) len, &symbol);
     return symbol;
 }
 
@@ -74,10 +88,11 @@ static bool symbol_map_set(symbol_t *s) {
     size_t len = strlen(s->ident);
     uint32_t hash = table_hash(s->ident, len);
 
-    while (atomic_flag_test_and_set_explicit(&symbol_lock, memory_order_acquire)) {
+    symbol_shard_t *shard = symbol_shard(hash);
+    while (atomic_flag_test_and_set_explicit(&shard->lock, memory_order_acquire)) {
         sched_yield();
     }
-    symbol_map_t *map = atomic_load_explicit(&symbol_map, memory_order_relaxed);
+    symbol_map_t *map = atomic_load_explicit(&shard->map, memory_order_relaxed);
     // half full at most, a lookup of a name that is not there goes on to the next free slot
     if ((map->count + 1) * 2 > map->capacity) {
         symbol_map_t *larger = symbol_map_new(map->capacity * 2);
@@ -90,7 +105,7 @@ static bool symbol_map_set(symbol_t *s) {
                 symbol_slot_fill(larger, slot, old->key, old->hash, old->len, symbol);
             }
         }
-        atomic_store_explicit(&symbol_map, larger, memory_order_release);
+        atomic_store_explicit(&shard->map, larger, memory_order_release);
         map = larger;
     }
 
@@ -101,7 +116,7 @@ static bool symbol_map_set(symbol_t *s) {
     } else {
         atomic_store_explicit(&slot->symbol, s, memory_order_release);
     }
-    atomic_flag_clear_explicit(&symbol_lock, memory_order_release);
+    atomic_flag_clear_explicit(&shard->lock, memory_order_release);
     return !former;
 }
 
@@ -225,7 +240,10 @@ static void symbol_register_builtin_types() {
 }
 
 void symbol_init() {
-    atomic_store_explicit(&symbol_map, symbol_map_new(1024), memory_order_release);
+    for (int i = 0; i < 1 << SYMBOL_SHARD_BITS; ++i) {
+        atomic_store_explicit(&symbol_shards[i].map, symbol_map_new(64), memory_order_release);
+        atomic_flag_clear_explicit(&symbol_shards[i].lock, memory_order_release);
+    }
     symbol_fn_list = slice_new();
     symbol_var_list = slice_new();
 

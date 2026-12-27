@@ -49,13 +49,21 @@ static inline char *label_ident_with_prefix(module_t *m, char *ident) {
     return ident_with_count(m->label_prefix, ident, m->var_unique_count++);
 }
 
-// the name a variable was written with: pkg.main.b_3 is b
+// The name of a local in the whole program: module.ident_<fn>_<n>. Each fn has its own numbers, as they are analyzed at
+// the same time
+static inline char *local_unique_ident(module_t *m, char *ident) {
+    return ident_with_count(NULL, ident_with_count(m->ident, ident, m->analyzer_fn), m->analyzer_locals++);
+}
+
+// the name a local was written with: pkg.main.b_7_3 is b
 static inline char *var_display_ident(char *unique) {
     char *dot = strrchr(unique, '.');
     char *name = strdup(dot ? dot + 1 : unique);
-    char *underscore = strrchr(name, '_');
-    if (underscore && underscore[1] != '\0' && strspn(underscore + 1, "0123456789") == strlen(underscore + 1)) {
-        *underscore = '\0';
+    for (int i = 0; i < 2; ++i) {
+        char *underscore = strrchr(name, '_');
+        if (underscore && underscore[1] != '\0' && strspn(underscore + 1, "0123456789") == strlen(underscore + 1)) {
+            *underscore = '\0';
+        }
     }
     return name;
 }

@@ -250,6 +250,8 @@ struct module_t {
     // analyzer
     analyzer_fndef_t *analyzer_current;
     ast_fndef_t *analyzer_global;
+    int analyzer_fn; // the number of analyzer_global in the program
+    int analyzer_locals; // how many names its locals have so far, see local_unique_ident
 
     // 编译器前端统一使用
     int current_line;
