@@ -2786,8 +2786,8 @@ static lir_operand_t *linear_unary(module_t *m, ast_expr_t expr, lir_operand_t *
     if (unary_expr->op == AST_OP_NEG && first->assert_type == LIR_OPERAND_IMM) {
         lir_imm_t *imm = first->value;
         assertf(is_number(imm->kind), "only number can neg operate");
-        if (imm->kind == TYPE_INT) {
-            imm->int_value = 0 - imm->int_value;
+        if (is_integer(imm->kind)) {
+            lir_fold_normalize(imm->kind, (int64_t) (0 - imm->uint_value), &imm->int_value);
         } else {
             imm->f64_value = 0 - imm->f64_value;
         }
@@ -3765,6 +3765,9 @@ static lir_operand_t *linear_as_expr(module_t *m, ast_expr_t expr, lir_operand_t
             }
         } else if (target_size < src_size) {
             OP_PUSH(lir_op_trunc(target, src_operand));
+        } else if (!lir_same_extension(as_expr->src.type.kind, as_expr->target_type.kind)) {
+            OP_PUSH(is_unsigned(as_expr->target_type.kind) ? lir_op_uext(target, src_operand)
+                                                           : lir_op_sext(target, src_operand));
         } else {
             OP_PUSH(lir_op_move(target, src_operand));
         }

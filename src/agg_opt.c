@@ -152,7 +152,8 @@ static int leaf_index(cand_t *c, int64_t off) {
 
 static bool class_compatible(type_t a, type_t b) {
     return a.storage_size == b.storage_size &&
-           type_kind_trans_alloc(a.map_imm_kind) == type_kind_trans_alloc(b.map_imm_kind);
+           type_kind_trans_alloc(a.map_imm_kind) == type_kind_trans_alloc(b.map_imm_kind) &&
+           lir_same_extension(a.map_imm_kind, b.map_imm_kind);
 }
 
 static cand_t *alias_of(sroa_t *s, lir_operand_t *o) {

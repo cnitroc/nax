@@ -296,7 +296,12 @@ static linked_t *amd64_lower_factor(closure_t *c, lir_op_t *op) {
         // 将被除数加载到AL
         lir_operand_t *al_operand = operand_new(LIR_OPERAND_REG, al);
         lir_operand_t *ah_operand = operand_new(LIR_OPERAND_REG, ah);
-        linked_push(list, lir_op_move(al_operand, op->first));
+        // div 的被除数是整个 AX: 寄存器中 8 位值的高位不确定, 所以需要零扩展(idiv 使用 cbw 扩展)
+        if (op_code == LIR_OPCODE_UDIV && op->first->assert_type == LIR_OPERAND_VAR) {
+            linked_push(list, lir_op_uext(lir_reg_operand(rax->index, type_kind_new(TYPE_UINT32)), op->first));
+        } else {
+            linked_push(list, lir_op_move(al_operand, op->first));
+        }
 
         lir_operand_t *dividend_operand = lir_regs_operand(2, al_operand->value, ah_operand->value);
 

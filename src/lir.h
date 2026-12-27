@@ -827,6 +827,16 @@ static inline lir_op_t *lir_op_sext(lir_operand_t *dst, lir_operand_t *src) {
     return lir_op_new(LIR_OPCODE_SEXT, src, NULL, dst);
 }
 
+/**
+ * Whether a register is the same for the same bits of kind a and of kind b, both as wide: one can then stand in for
+ * the other. arm64 and riscv64 have no instructions as narrow as every integer and keep a narrow one extended by its
+ * own sign, so on riscv64 an i32 is no u32, and on both an i16 is no u16, before it is extended again
+ */
+static inline bool lir_same_extension(type_kind a, type_kind b) {
+    int whole = BUILD_ARCH == ARCH_RISCV64 ? QWORD : BUILD_ARCH == ARCH_ARM64 ? DWORD : 0;
+    return !is_integer(a) || !is_integer(b) || type_kind_sizeof(a) >= whole || is_signed(a) == is_signed(b);
+}
+
 static inline lir_op_t *lir_op_trunc(lir_operand_t *dst, lir_operand_t *src) {
     return lir_op_new(LIR_OPCODE_TRUNC, src, NULL, dst);
 }

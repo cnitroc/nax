@@ -468,6 +468,10 @@ static slice_t *arm64_native_sext(closure_t *c, lir_op_t *op) {
     } else {
         slice_push(operations, ARM64_INST(R_MOV, result, source));
     }
+    // the sign lies above the width of a narrow unsigned result
+    if (result_size < DWORD && is_unsigned(lir_operand_type(op->output).map_imm_kind)) {
+        arm64_extend_narrow(op, operations, result);
+    }
 
     return operations;
 }

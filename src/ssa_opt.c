@@ -120,7 +120,7 @@ static bool reg_kind_ok(type_kind k) {
     return is_number(k) || is_vector(k) || k == TYPE_ANYPTR;
 }
 
-// one var can stand in for the other: the same register class and width
+// one var can stand in for the other: the same register class, width and extension
 static bool same_reg_class(lir_var_t *a, lir_var_t *b) {
     type_kind ka = a->type.map_imm_kind;
     type_kind kb = b->type.map_imm_kind;
@@ -130,7 +130,8 @@ static bool same_reg_class(lir_var_t *a, lir_var_t *b) {
     if (is_vector(ka) || is_vector(kb)) {
         return ka == kb;
     }
-    return type_kind_sizeof(ka) == type_kind_sizeof(kb) && type_kind_trans_alloc(ka) == type_kind_trans_alloc(kb);
+    return type_kind_sizeof(ka) == type_kind_sizeof(kb) && type_kind_trans_alloc(ka) == type_kind_trans_alloc(kb) &&
+           lir_same_extension(ka, kb);
 }
 
 static bool pinned(closure_t *c, lir_var_t *v) {
@@ -3565,12 +3566,13 @@ static int value_id(values_t *v, lir_var_t *var) {
     return note_of(v, id)->def ? note_of(v, id)->same : -1;
 }
 
-// the width and register file of a kind, 0 for one no register holds
+// the width, register file and extension of a kind, 0 for one no register holds
 static int reg_cls(type_kind k) {
     if (!reg_kind_ok(k)) {
         return 0;
     }
-    return (int) type_kind_sizeof(k) * 4 + (is_vector(k) ? 2 : is_float(k) ? 1 : 0);
+    bool sign = !lir_same_extension(k, TYPE_UINT64);
+    return (int) type_kind_sizeof(k) * 4 + (is_vector(k) ? 2 : is_float(k) ? 1 : sign ? 3 : 0);
 }
 
 static bool header_part(lir_indirect_addr_t *addr) {
