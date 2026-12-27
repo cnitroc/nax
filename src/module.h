@@ -18,31 +18,43 @@ static inline char *ident_with_prefix(char *module_ident, char *ident) {
         return ident;
     }
 
-    char *temp = str_connect(module_ident, ".");
-    temp = str_connect(temp, ident);
-    return temp;
+    return str_connect_by(module_ident, ident, ".");
+}
+
+// prefix.ident_count, or ident_count without a prefix
+static inline char *ident_with_count(char *prefix, char *ident, int64_t count) {
+    assert(count >= 0);
+    size_t prefix_len = prefix ? strlen(prefix) + 1 : 0;
+    size_t len = strlen(ident);
+    char digits[24];
+    int first = sizeof(digits);
+    do {
+        digits[--first] = (char) ('0' + count % 10);
+        count /= 10;
+    } while (count > 0);
+
+    char *result = mallocz(prefix_len + len + 1 + sizeof(digits) - first + 1);
+    if (prefix) {
+        memcpy(result, prefix, prefix_len - 1);
+        result[prefix_len - 1] = '.';
+    }
+    memcpy(result + prefix_len, ident, len);
+    result[prefix_len + len] = '_';
+    memcpy(result + prefix_len + len + 1, digits + first, sizeof(digits) - first);
+    return result;
 }
 
 static inline char *label_ident_with_unique(char *ident) {
-    size_t size = strlen(ident) + 32;
-    char *result = mallocz(size);
-    snprintf(result, size, "%s_%" PRId64, ident, global_var_unique_count++);
-    return result;
+    return ident_with_count(NULL, ident, global_var_unique_count++);
 }
 
 static inline char *label_ident_with_prefix(module_t *m, char *ident) {
-    int64_t size = strlen(ident) + 10 + 2;
-    char *result = mallocz(size);
-    snprintf(result, size, "%s_%d", ident, m->var_unique_count++);
     assert(m->label_prefix);
-    return ident_with_prefix(m->label_prefix, result);
+    return ident_with_count(m->label_prefix, ident, m->var_unique_count++);
 }
 
 static inline char *var_ident_with_index(module_t *m, char *ident) {
-    size_t size = strlen(ident) + 32;
-    char *result = mallocz(size);
-    snprintf(result, size, "%s_%" PRId64, ident, global_var_unique_count++);
-    return result;
+    return ident_with_count(NULL, ident, global_var_unique_count++);
 }
 
 // the name a variable was written with: pkg.main.b_3 is b
@@ -57,16 +69,10 @@ static inline char *var_display_ident(char *unique) {
 }
 
 static inline char *var_unique_ident(module_t *m, char *ident) {
-    size_t size = strlen(ident) + 32;
-    char *result = mallocz(size);
-
-    if (m->ident) {
-        snprintf(result, size, "%s_%d", ident, m->var_unique_count++);
-    } else {
-        snprintf(result, size, "%s_%" PRId64, ident,
-                 global_var_unique_count++);
+    if (!m->ident) {
+        return ident_with_count(NULL, ident, global_var_unique_count++);
     }
-    return ident_with_prefix(m->ident, result);
+    return ident_with_count(m->ident, ident, m->var_unique_count++);
 }
 
 module_t *module_build(ast_import_t *import, char *source_path, module_type_t type);

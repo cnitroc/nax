@@ -456,7 +456,6 @@ static clone_var_t *clone_var(splice_t *s, lir_var_t *v) {
         return to;
     }
     to->ident = splice_name(v->ident, s->var_suffix);
-    symbol_table_set_var(to->ident, v->type, s->m);
     if (table_exist(s->callee->stack_pins, v->old)) {
         // the address of the callee's var is taken, so is the address of the clone
         table_set(s->caller->stack_pins, to->ident, (void *) 1);

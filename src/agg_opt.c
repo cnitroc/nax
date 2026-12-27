@@ -609,7 +609,7 @@ static void classify(sroa_t *s) {
 }
 
 static lir_operand_t *leaf_var(sroa_t *s, cand_t *c, int index, int pos) {
-    lir_operand_t *v = lir_operand_copy(lir_var_operand(s->m, c->leaf_idents[index]));
+    lir_operand_t *v = operand_new(LIR_OPERAND_VAR, lir_var_typed(c->leaf_idents[index], c->leaves[index].type));
     v->pos = pos;
     return v;
 }
@@ -2234,7 +2234,7 @@ static void copy_elim(closure_t *c) {
 // the scalars of c start undefined at op
 static void leaf_nops(sroa_t *s, cand_t *c, lir_op_t *op, linked_t *out) {
     for (int j = 0; j < c->nleaves; ++j) {
-        lir_op_t *nop = lir_op_nop_def(lir_var_operand(s->m, c->leaf_idents[j]));
+        lir_op_t *nop = lir_op_nop_def(leaf_var(s, c, j, LIR_FLAG_OUTPUT));
         stamp(nop, op);
         linked_push(out, nop);
     }
@@ -2307,9 +2307,7 @@ static void sroa(closure_t *c) {
         }
         accepted++;
         for (int k = 0; k < cd->nleaves; ++k) {
-            char *ident = var_unique_ident(s.m, TEMP_IDENT);
-            symbol_table_set_var(ident, cd->leaves[k].type, s.m);
-            cd->leaf_idents[k] = ident;
+            cd->leaf_idents[k] = var_unique_ident(s.m, TEMP_IDENT);
         }
     }
     if (accepted == 0) {

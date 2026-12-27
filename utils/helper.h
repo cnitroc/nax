@@ -472,7 +472,8 @@ static inline char *str_connect(char *a, char *b) {
     size_t dst_len = strlen(a);
     size_t src_len = strlen(b);
     char *buf = mallocz(dst_len + src_len + 1);
-    sprintf(buf, "%s%s", a, b);
+    memcpy(buf, a, dst_len);
+    memcpy(buf + dst_len, b, src_len);
     return buf;
 }
 

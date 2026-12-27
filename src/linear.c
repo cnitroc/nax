@@ -993,7 +993,7 @@ static lir_operand_t *global_fn_symbol(module_t *m, ast_expr_t expr) {
 
     ast_ident *ident = expr.value;
     symbol_t *s = symbol_table_get(ident->literal);
-    assertf(s, "ident %s not declare");
+    assertf(s, "ident %s not declare", ident->literal);
     if (s->type != SYMBOL_FN) {
         return NULL;
     }
@@ -1079,7 +1079,7 @@ static void linear_rt_call_at(module_t *m, char *rt_call, lir_operand_t *result)
 // the address captured by &x.
 static void linear_bind_local_storage(module_t *m, ast_var_decl_t *var_decl, bool is_param) {
     symbol_t *s = symbol_table_get(var_decl->ident);
-    assertf(s, "ident %s not declare");
+    assertf(s, "ident %s not declare", var_decl->ident);
     assert(s->type == SYMBOL_VAR);
     ast_var_decl_t *symbol_var = s->ast_value;
 
@@ -1087,8 +1087,10 @@ static void linear_bind_local_storage(module_t *m, ast_var_decl_t *var_decl, boo
         type_array_t *cell = NEW(type_array_t);
         cell->element_type = symbol_var->type;
         cell->length = 1;
-        lir_operand_t *slot = temp_var_operand_with_alloc(m, type_new(TYPE_ARR, cell));
+        type_t cell_type = type_new(TYPE_ARR, cell);
+        lir_operand_t *slot = temp_var_operand_with_alloc(m, cell_type);
         symbol_var->storage_ident = ((lir_var_t *) slot->value)->ident;
+        symbol_table_set_var(symbol_var->storage_ident, cell_type, m);
         lir_operand_t *dst = indirect_addr_operand(m, symbol_var->type, slot, 0);
         OP_PUSH(lir_op_move(dst, lir_var_operand(m, var_decl->ident)));
         return;
@@ -1107,6 +1109,7 @@ static void linear_bind_local_storage(module_t *m, ast_var_decl_t *var_decl, boo
     // 由于数据在堆中分配，所以不需要调用 temp_var_operand_with_alloc 触发栈分配
     lir_operand_t *heap_operand = temp_var_operand(m, heap_type);
     symbol_var->storage_ident = ((lir_var_t *) heap_operand->value)->ident;
+    symbol_table_set_var(symbol_var->storage_ident, heap_type, m);
 
     lir_operand_t *temp_operand = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
 
@@ -1172,10 +1175,21 @@ static lir_operand_t *linear_var_decl(module_t *m, ast_var_decl_t *var_decl) {
  */
 static lir_operand_t *linear_fn_value(module_t *m, ast_fndef_t *fndef, lir_operand_t *target);
 
+// an expression that names temp, a var of type t the compiler made. linear_ident finds an ident in the symbol table,
+// so the var is put there under its name
+static ast_expr_t *linear_temp_ident_expr(module_t *m, int line, int column, lir_operand_t *temp, type_t t) {
+    assert(temp->assert_type == LIR_OPERAND_VAR);
+    char *ident = ((lir_var_t *) temp->value)->ident;
+    symbol_table_set_var(ident, t, m);
+    ast_expr_t *expr = ast_ident_expr(line, column, ident);
+    expr->type = t;
+    return expr;
+}
+
 static lir_operand_t *linear_ident(module_t *m, ast_expr_t expr, lir_operand_t *target) {
     ast_ident *ident = expr.value;
     symbol_t *s = symbol_table_get(ident->literal);
-    assertf(s, "ident %s not declare");
+    assertf(s, "ident %s not declare", ident->literal);
 
     // an errset is its id, an immediate
     if (s->type == SYMBOL_ERRSET) {
@@ -1659,12 +1673,10 @@ static void linear_tuple_destr(module_t *m, ast_tuple_destr_t *destr, lir_operan
             lir_operand_t *temp_var = temp_var_operand(m, element->type);
             OP_PUSH(lir_op_move(temp_var, element_src_operand));
 
-            char *ident = ((lir_var_t *) temp_var->value)->ident;
-
             ast_assign_stmt_t *assign_stmt = NEW(ast_assign_stmt_t);
             assign_stmt->left = *element;
-            assign_stmt->right = *ast_ident_expr(m->current_line, m->current_column, ident);
-            assign_stmt->right.type = element->type;
+            assign_stmt->right = *linear_temp_ident_expr(m, m->current_line, m->current_column, temp_var,
+                                                         element->type);
             linear_assign(m, assign_stmt);
         } else if (element->assert_type == AST_EXPR_TUPLE_DESTR) {
             ast_tuple_destr_t *tuple_destr = element->value;
@@ -4121,10 +4133,8 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
 
             if (match_expr->subject) {
                 assert(subject_operand->assert_type == LIR_OPERAND_VAR);
-                lir_var_t *subject_var = subject_operand->value;
-                ast_expr_t *subject_new_expr = ast_ident_expr(cond_expr->line, cond_expr->column,
-                                                              subject_var->ident);
-                subject_new_expr->type = match_expr->subject->type;
+                ast_expr_t *subject_new_expr = linear_temp_ident_expr(m, cond_expr->line, cond_expr->column,
+                                                                      subject_operand, match_expr->subject->type);
 
                 // 不太好改写, 毕竟一个是 a, 一个是 b, 但是也不算难改写。提取 ident 即可
                 if (cond_expr->assert_type == AST_EXPR_IS) {
@@ -4156,10 +4166,8 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
             assert(match_case->handle_body->count > 0);
             ast_stmt_t *as_stmt = match_case->handle_body->take[0];
 
-            lir_var_t *subject_var = subject_operand->value;
-            ast_expr_t *new_src_expr = ast_ident_expr(as_stmt->line, as_stmt->column,
-                                                      subject_var->ident);
-            new_src_expr->type = match_expr->subject->type;
+            ast_expr_t *new_src_expr = linear_temp_ident_expr(m, as_stmt->line, as_stmt->column, subject_operand,
+                                                              match_expr->subject->type);
 
             if (as_stmt->assert_type == AST_STMT_VARDEF) {
                 ast_vardef_stmt_t *vardef_stmt = as_stmt->value;

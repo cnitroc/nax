@@ -544,7 +544,7 @@ static void ssa_add_phi(ssa_t *s) {
                 inserted[b] = id + 1;
 
                 if (!named) {
-                    named = lir_var_operand(c->module, var->ident);
+                    named = operand_new(LIR_OPERAND_VAR, lir_var_typed(var->ident, var->type));
                     ((lir_var_t *) named->value)->id = id;
                 }
                 lir_operand_t *body_param = lir_new_phi_body(named, df_block->preds->count);

@@ -357,22 +357,22 @@ static inline lir_operand_t *operand_new(lir_operand_type_t type, void *value) {
     return operand;
 }
 
-static inline lir_var_t *lir_var_new(module_t *m, char *ident) {
+// A var the compiler makes, its type comes with it: the symbol table holds the vars of the program only.
+static inline lir_var_t *lir_var_typed(char *ident, type_t type) {
     lir_var_t *var = NEW(lir_var_t);
     var->ident = ident;
     var->old = ident;
-    var->flag = 0;
-    var->must_hint = NULL;
+    var->type = type;
+    var->flag = type_kind_trans_alloc(type.map_imm_kind);
+    return var;
+}
 
+static inline lir_var_t *lir_var_new(module_t *m, char *ident) {
     symbol_t *s = symbol_table_get(ident);
     assertf(s, "notfound symbol=%s", ident);
     assertf(s->type == SYMBOL_VAR, "symbol=%s type not var", ident);
 
-    ast_var_decl_t *global_var = s->ast_value;
-    var->type = global_var->type;
-    var->flag |= type_kind_trans_alloc(global_var->type.map_imm_kind);
-
-    return var;
+    return lir_var_typed(ident, ((ast_var_decl_t *) s->ast_value)->type);
 }
 
 uint32_t lir_var_number(closure_t *c, lir_var_t *var);
@@ -1238,14 +1238,7 @@ static inline lir_operand_t *global_var_operand(module_t *m, type_t type) {
 static inline lir_operand_t *temp_var_operand(module_t *m, type_t type) {
     assert(type.kind > 0);
 
-    string result = var_unique_ident(m, TEMP_IDENT);
-
-    // 注册到符号表
-    symbol_table_set_var(result, type, m);
-
-    lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var_new(m, result));
-
-    return target;
+    return operand_new(LIR_OPERAND_VAR, lir_var_typed(var_unique_ident(m, TEMP_IDENT), type));
 }
 
 /**
@@ -1255,10 +1248,7 @@ static inline lir_operand_t *temp_var_operand(module_t *m, type_t type) {
 static inline lir_operand_t *temp_var_operand_with_alloc(module_t *m, type_t type) {
     assert(type.kind > 0);
 
-    string unique_ident = var_unique_ident(m, TEMP_IDENT);
-    symbol_table_set_var(unique_ident, type, m);
-
-    lir_var_t *lir_var = lir_var_new(m, unique_ident);
+    lir_var_t *lir_var = lir_var_typed(var_unique_ident(m, TEMP_IDENT), type);
     lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var);
 
     // 如果 type 是一个 struct, 则为 struct 申请足够的空间
@@ -1278,10 +1268,7 @@ static inline lir_operand_t *temp_var_operand_with_alloc(module_t *m, type_t typ
 static inline lir_operand_t *lower_temp_var_operand(closure_t *c, linked_t *list, type_t type) {
     assert(type.kind > 0);
 
-    string unique_ident = var_unique_ident(c->module, TEMP_IDENT);
-    symbol_table_set_var(unique_ident, type, c->module);
-
-    lir_var_t *lir_var = lir_var_new(c->module, unique_ident);
+    lir_var_t *lir_var = lir_var_typed(var_unique_ident(c->module, TEMP_IDENT), type);
     lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var);
 
     // 如果 type 是一个 struct, 则为 struct 申请足够的空间
@@ -1304,14 +1291,12 @@ static inline lir_operand_t *lower_temp_var_with_hint(closure_t *c, linked_t *li
     assert(type.kind > 0);
     assert(type.storage_kind > 0);
     assert(hint_reg != NULL);
-    string unique_ident = var_unique_ident(c->module, TEMP_IDENT);
 
     if (type.storage_kind != STORAGE_KIND_DIR) {
         type = type_kind_new(TYPE_ANYPTR);
     }
-    symbol_table_set_var(unique_ident, type, c->module);
 
-    lir_var_t *lir_var = lir_var_new(c->module, unique_ident);
+    lir_var_t *lir_var = lir_var_typed(var_unique_ident(c->module, TEMP_IDENT), type);
     lir_var->must_hint = hint_reg; // Set the register hint
     lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var);
 
@@ -1363,25 +1348,13 @@ static inline lir_operand_t *indirect_addr_operand(module_t *m, type_t type, lir
     return operand_new(LIR_OPERAND_INDIRECT_ADDR, addr);
 }
 
-static inline lir_operand_t *unique_var_operand_no_module(module_t *m, type_t type, char *ident) {
-    string result = var_ident_with_index(m, ident);
-
-    symbol_table_set_var(result, type, m);
-
-    return operand_new(LIR_OPERAND_VAR, lir_var_new(m, result));
-}
-
 /**
  * 临时变量是否影响变量入栈？
  * @param type
  * @return
  */
 static inline lir_operand_t *unique_var_operand(module_t *m, type_t type, char *ident) {
-    string result = var_unique_ident(m, ident);
-
-    symbol_table_set_var(result, type, m);
-
-    return operand_new(LIR_OPERAND_VAR, lir_var_new(m, result));
+    return operand_new(LIR_OPERAND_VAR, lir_var_typed(var_unique_ident(m, ident), type));
 }
 
 /**
