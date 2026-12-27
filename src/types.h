@@ -294,7 +294,7 @@ struct module_t {
 
     slice_t *ast_fndefs;
     slice_t *ast_typedefs;
-    linked_t *temp_worklist; // ast_fndef
+    linked_t *temp_worklist; // ast_fndef, the fns specialized so far whose bodies are to be inferred
 
     // closure_t
     slice_t *closures; // 包含 lir, 无论是 local 还是 global 都会在这里进行注册

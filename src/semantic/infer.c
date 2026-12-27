@@ -4383,7 +4383,9 @@ static type_t reduction_struct(module_t *m, type_t t, struct sc_map_s64 *visited
             reduction_element(m, &p->type, visited);
         }
 
-        if (p->right) {
+        // While the type arguments are open (generics_args_table, generics) the type is only compared with others. A
+        // default value belongs to the type with its arguments.
+        if (p->right && m->infer_type_args_stack) {
             type_t right_type = infer_in_type(m, p->right, p->type);
             if (p->type.kind == TYPE_UNKNOWN) {
                 INFER_ASSERTF(type_confirmed(right_type), "struct property '%s' type not confirmed", p->name);
@@ -4599,6 +4601,11 @@ static type_t reduction_typedef(module_t *m, type_t t, ast_typedef_stmt_t *typed
         typedef_stmt->type_expr.ident = t.ident;
     }
 
+    // nothing in it depends on type arguments that are open where it is named
+    ct_stack_t *stack = m->infer_type_args_stack;
+    if (!stack) {
+        m->infer_type_args_stack = stack_new();
+    }
     // Where the typedef comes up again below, it is reduced again as a part of the type around it.
     infer_log_t *log = infer_log;
     if (log && !typedef_stmt->infer_log) {
@@ -4606,6 +4613,7 @@ static type_t reduction_typedef(module_t *m, type_t t, ast_typedef_stmt_t *typed
     }
     typedef_stmt->type_expr = reduction_type_visited(m, typedef_stmt->type_expr, visited);
     infer_log = log;
+    m->infer_type_args_stack = stack;
 
     type_t right_type_expr = type_copy(m, typedef_stmt->type_expr);
     t.kind = right_type_expr.kind;
@@ -5994,10 +6002,6 @@ static void infer_declarations(slice_t *modules) {
                 continue;
             }
 
-            // the passes before may have specialized fns already
-            if (!m->temp_worklist) {
-                m->temp_worklist = linked_new();
-            }
             for (int j = 0; j < m->ast_fndefs->count; ++j) {
                 ast_fndef_t *fn = m->ast_fndefs->take[j];
                 assert(!fn->is_local);
