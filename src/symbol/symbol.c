@@ -162,7 +162,8 @@ static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void 
         slice_push(symbol_fn_list, s);
     }
 
-    if (type == SYMBOL_VAR) {
+    // the list serves the symbol table of the runtime, a local var is not in it
+    if (type == SYMBOL_VAR && !is_local) {
         slice_push(symbol_var_list, s);
     }
 

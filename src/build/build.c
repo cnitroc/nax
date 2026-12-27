@@ -1327,7 +1327,7 @@ static void build_init(char *build_entry) {
     assertf(!dir_exists(SOURCE_PATH), "build output='%s' cannot be a directory", BUILD_OUTPUT);
 
     // type ct_rtype_table
-    ct_rtype_table = table_new();
+    sc_map_init_64(&ct_rtype_table, 0, 0);
     ct_rtype_list = ct_list_new(sizeof(rtype_t));
     ct_rtype_data = NULL;
     ct_rtype_count = 0;

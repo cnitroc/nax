@@ -4584,10 +4584,7 @@ STATUS_DONE:
         t.args = args; // args 与 ident 绑定
     }
 
-    struct sc_map_s64 recycle_visited;
-    sc_map_init_s64(&recycle_visited, 0, 0);
-    void *found = type_recycle_check(m, &t, &recycle_visited);
-    sc_map_term_s64(&recycle_visited);
+    void *found = type_recycle_check(m, &t, NULL);
     if (found) {
         INFER_ASSERTF(false, "recycle use type '%s'", (char *) found);
     }

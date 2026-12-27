@@ -131,7 +131,7 @@ extern uint64_t ct_rtype_count; // 从 list 中提取而来
 extern uint8_t *ct_rtype_data;
 extern uint64_t ct_rtype_size; // rtype + gc_bits + element_kinds 的总数据量大小, sh_size 预申请需要该值，已经在 reflect_type 时计算完毕
 extern list_t *ct_rtype_list;
-extern table_t *ct_rtype_table; // 避免 rtype_vec 重复写入
+extern struct sc_map_64 ct_rtype_table; // hash -> index in ct_rtype_list, 避免 rtype_vec 重复写入
 
 // - errset
 extern slice_t *ct_errset_names; // display names, the errset with id i + 1 at index i

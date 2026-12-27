@@ -297,16 +297,43 @@ static inline addr_t fetch_addr_value(addr_t addr) {
     return *p;
 }
 
+#define HASH_INIT 2166136261u
+
 static inline uint32_t hash_data(uint8_t *data, uint64_t size) {
     assert(size > 0);
     assert(data);
 
-    uint32_t hash = 2166136261u;
+    uint32_t hash = HASH_INIT;
     for (int i = 0; i < size; ++i) {
         hash ^= data[i];
         hash *= 16777619;
     }
     return hash;
+}
+
+// hash_data of a text in pieces: starting from HASH_INIT, the hash of the text so far with str appended
+static inline uint32_t hash_append(uint32_t hash, const char *str) {
+    for (; *str; ++str) {
+        hash ^= (uint8_t) *str;
+        hash *= 16777619;
+    }
+    return hash;
+}
+
+// the same with the decimal digits of n appended
+static inline uint32_t hash_append_int(uint32_t hash, int64_t n) {
+    char digits[24];
+    int i = sizeof(digits) - 1;
+    digits[i] = '\0';
+    uint64_t rest = n < 0 ? 0 - (uint64_t) n : (uint64_t) n;
+    do {
+        digits[--i] = (char) ('0' + rest % 10);
+        rest /= 10;
+    } while (rest > 0);
+    if (n < 0) {
+        digits[--i] = '-';
+    }
+    return hash_append(hash, digits + i);
 }
 
 static inline uint32_t hash_string(char *str) {
@@ -488,6 +515,8 @@ static inline char *file_read(char *path) {
         exit(74);
     }
 
+    // read into the result directly: with a buffer the seek to the end reads the last block, only to drop it
+    setvbuf(file, NULL, _IONBF, 0);
     fseek(file, 0L, SEEK_END);
     size_t fileSize = ftell(file);
     rewind(file);
