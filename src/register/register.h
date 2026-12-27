@@ -12,12 +12,12 @@
 #include "utils/type.h"
 
 // -------- reg start -----------
-extern table_t *reg_table; // 根据 index 和 size 定位具体的寄存器
+extern reg_t *reg_by_size[3][UINT8_MAX + 1][8]; // reg_class, index, log2 of the size
 extern slice_t *regs;
 extern reg_t *alloc_regs[UINT8_MAX];
 
 static inline void reg_init() {
-    reg_table = table_new();
+    memset(reg_by_size, 0, sizeof(reg_by_size));
     regs = slice_new();
     memset(alloc_regs, 0, sizeof(alloc_regs));
 
@@ -78,8 +78,6 @@ static inline uint8_t alloc_reg_count() {
     assertf(false, "not support arch %d", BUILD_ARCH);
     exit(1);
 }
-
-char *reg_table_key(lir_flag_t alloc_type, uint8_t index, uint8_t size);
 
 reg_t *reg_select(uint8_t index, type_kind imm_kind);
 

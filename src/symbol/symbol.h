@@ -5,6 +5,7 @@
 #include "utils/helper.h"
 #include "utils/linked.h"
 #include "utils/table.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #define PACKAGE_MAIN_IDENT "main"
@@ -47,14 +48,14 @@
  * 1. 局部变量与全局变量
  * 2. 函数
  * 3. 自定义 type, 例如 type foo = int
+ *
+ * Any thread may look a symbol up while others enter theirs, see symbol.c.
  */
-extern table_t *symbol_table;
 
+// the symbols the runtime gets a table of, in the order they came up in the program
 extern slice_t *symbol_fn_list;
 
 extern slice_t *symbol_var_list;
-
-extern slice_t *symbol_typedef_list;
 
 typedef enum {
     SYMBOL_VAR = 1,
@@ -71,7 +72,7 @@ typedef struct {
     void *ast_value; // ast_typedef_stmt/ast_var_decl/ast_fndef_t/closure_t/ast_constdef_stmt_t/ast_errset_stmt_t
     module_t *owner; // 模块声明的所属 module; 局部、内建和编译器生成符号为 NULL
     bool is_pub; // owner 非 NULL 时表示能否被其他 module 访问
-    int64_t ref_count; // 引用计数
+    atomic_bool is_used; // code names it, see symbol_table_get
     void *data;
 } symbol_t;
 
@@ -85,6 +86,11 @@ static inline bool is_builtin_call(char *ident) {
            str_equal(ident, "println");
 }
 
+// enters the symbol without a place in symbol_fn_list and symbol_var_list, which symbol_list gives it
+symbol_t *symbol_table_put(char *ident, symbol_type_t type, void *ast_value, bool is_local, module_t *owner, bool is_pub);
+
+void symbol_list(symbol_t *symbol);
+
 symbol_t *symbol_table_set(char *ident, symbol_type_t type, void *ast_value, bool is_local);
 
 symbol_t *symbol_table_set_module(char *ident, symbol_type_t type, void *ast_value, module_t *owner, bool is_pub);
@@ -96,8 +102,6 @@ symbol_t *symbol_typedef_add_method(char *typedef_ident, char *method_ident, ast
 symbol_t *symbol_table_get(char *ident);
 
 symbol_t *symbol_table_get_noref(char *ident);
-
-void symbol_table_delete(char *ident);
 
 // compiler 阶段临时生成的数据
 static inline void symbol_table_set_var(char *unique_ident, type_t type, module_t *m) {

@@ -6,7 +6,56 @@
 
 #include "src/debug/debug.h"
 #include "src/error.h"
+#include "src/parallel.h"
 #include "utils/linked.h"
+
+/**
+ * linear runs on all closures at the same time: what it finds out about a var stays in the closure, the symbol table
+ * and the syntax tree are only read.
+ */
+static symbol_t *linear_symbol(module_t *m, char *ident) {
+    table_t *temps = m->current_closure->temp_symbols;
+    symbol_t *s = temps ? table_get(temps, ident) : NULL;
+    return s ? s : symbol_table_get(ident);
+}
+
+// a var linear makes that an expression or #naked asm names
+static void linear_set_symbol(module_t *m, char *ident, type_t type) {
+    closure_t *c = m->current_closure;
+    ast_var_decl_t *var_decl = NEW(ast_var_decl_t);
+    var_decl->type = type;
+    var_decl->ident = ident;
+    symbol_t *s = NEW(symbol_t);
+    s->ident = ident;
+    s->type = SYMBOL_VAR;
+    s->ast_value = var_decl;
+    s->is_local = true;
+    if (!c->temp_symbols) {
+        c->temp_symbols = table_new();
+    }
+    table_set(c->temp_symbols, ident, s);
+}
+
+static void linear_set_storage(module_t *m, ast_var_decl_t *var_decl, lir_operand_t *address) {
+    closure_t *c = m->current_closure;
+    if (!c->storages) {
+        c->storages = table_new();
+    }
+    table_set(c->storages, var_decl->ident, address->value);
+}
+
+// the var that holds the address of var_decl, NULL when var_decl is a var itself
+static lir_var_t *linear_storage(module_t *m, ast_var_decl_t *var_decl) {
+    table_t *storages = m->current_closure->storages;
+    return storages ? table_get(storages, var_decl->ident) : NULL;
+}
+
+static lir_operand_t *lir_var_operand(module_t *m, char *ident) {
+    symbol_t *s = linear_symbol(m, ident);
+    assertf(s, "notfound symbol=%s", ident);
+    assertf(s->type == SYMBOL_VAR, "symbol=%s type not var", ident);
+    return operand_new(LIR_OPERAND_VAR, lir_var_typed(ident, ((ast_var_decl_t *) s->ast_value)->type));
+}
 
 static lir_operand_t *linear_errable_address(module_t *m) {
     closure_t *c = m->current_closure;
@@ -293,7 +342,7 @@ linear_inline_arr_element_addr(module_t *m, lir_operand_t *arr_target, lir_opera
     lir_operand_t *length_target = int_operand(arr_type.array->length);
 
     // index < length (unsigned, a negative index is out too) goes on
-    char *cmd_label_ident = label_ident_with_unique(".index");
+    char *cmd_label_ident = lir_label_ident(m->current_closure, ".index");
     char *end_label_ident = str_connect(cmd_label_ident, LABEL_END_SUFFIX);
     OP_PUSH(lir_op_new(LIR_OPCODE_BULT, index_target, length_target, lir_label_operand(end_label_ident, true)));
 
@@ -364,7 +413,7 @@ linear_inline_vec_element_addr(module_t *m, lir_operand_t *vec_target, lir_opera
     OP_PUSH(lir_op_move(length_target, length_src));
 
     // index < length (unsigned, a negative index is out too) goes on
-    char *cmd_label_ident = label_ident_with_unique(".index");
+    char *cmd_label_ident = lir_label_ident(m->current_closure, ".index");
     char *end_label_ident = str_connect(cmd_label_ident, LABEL_END_SUFFIX);
     OP_PUSH(lir_op_new(LIR_OPCODE_BULT, index_target, length_target, lir_label_operand(end_label_ident, true)));
 
@@ -412,7 +461,7 @@ static lir_operand_t *linear_super_move(module_t *m, type_t t, lir_operand_t *ds
         if (src->assert_type == LIR_OPERAND_INDIRECT_ADDR) {
         }
 
-        linked_t *temps = lir_memory_mov(m, t.storage_size, dst, src);
+        linked_t *temps = lir_memory_mov_type(m, t, dst, src);
         linked_concat(m->current_closure->operations, temps);
         return dst;
     }
@@ -435,6 +484,8 @@ static lir_operand_t *linear_default_string(module_t *m, type_t t, lir_operand_t
     lir_operand_t *hash_dst = indirect_addr_operand(m, type_kind_new(TYPE_INT64), target, offsetof(n_string_t, hash));
     lir_operand_t *allocator_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
                                                          offsetof(n_string_t, allocator));
+    lir_operand_t *allocator_vtable_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
+                                                                offsetof(n_string_t, allocator_vtable));
 
     OP_PUSH(lir_op_move(data_dst, int_operand(0)));
     OP_PUSH(lir_op_move(len_dst, int_operand(0)));
@@ -442,6 +493,7 @@ static lir_operand_t *linear_default_string(module_t *m, type_t t, lir_operand_t
     OP_PUSH(lir_op_move(elem_size_dst, int_operand(type_kind_sizeof(TYPE_UINT8))));
     OP_PUSH(lir_op_move(hash_dst, int_operand(type_hash(t))));
     OP_PUSH(lir_op_move(allocator_dst, int_operand(0)));
+    OP_PUSH(lir_op_move(allocator_vtable_dst, int_operand(0)));
 
     return target;
 }
@@ -461,6 +513,8 @@ static lir_operand_t *linear_string(module_t *m, type_t t, lir_operand_t *raw_st
     lir_operand_t *hash_dst = indirect_addr_operand(m, type_kind_new(TYPE_INT64), target, offsetof(n_string_t, hash));
     lir_operand_t *allocator_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
                                                          offsetof(n_string_t, allocator));
+    lir_operand_t *allocator_vtable_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
+                                                                offsetof(n_string_t, allocator_vtable));
 
     // string 是不可变对象，literal 可以直接引用 .data 段 raw_string
     OP_PUSH(lir_op_move(data_dst, raw_string));
@@ -470,6 +524,7 @@ static lir_operand_t *linear_string(module_t *m, type_t t, lir_operand_t *raw_st
     OP_PUSH(lir_op_move(hash_dst, int_operand(type_hash(t))));
     // a literal owns no memory, string.deinit leaves it alone
     OP_PUSH(lir_op_move(allocator_dst, int_operand(0)));
+    OP_PUSH(lir_op_move(allocator_vtable_dst, int_operand(0)));
 
     return target;
 }
@@ -534,6 +589,8 @@ linear_default_vec(module_t *m, type_t t, lir_operand_t *target) {
     lir_operand_t *hash_dst = indirect_addr_operand(m, type_kind_new(TYPE_INT64), target, offsetof(n_vec_t, hash));
     lir_operand_t *allocator_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
                                                          offsetof(n_vec_t, allocator));
+    lir_operand_t *allocator_vtable_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
+                                                                offsetof(n_vec_t, allocator_vtable));
 
     OP_PUSH(lir_op_move(data_dst, int_operand(0)));
     OP_PUSH(lir_op_move(len_dst, int_operand(0)));
@@ -541,6 +598,7 @@ linear_default_vec(module_t *m, type_t t, lir_operand_t *target) {
     OP_PUSH(lir_op_move(elem_size_dst, int_operand(t.vec->element_type.storage_size)));
     OP_PUSH(lir_op_move(hash_dst, int_operand(type_hash(t))));
     OP_PUSH(lir_op_move(allocator_dst, int_operand(0)));
+    OP_PUSH(lir_op_move(allocator_vtable_dst, int_operand(0)));
     return target;
 }
 
@@ -577,12 +635,15 @@ linear_unsafe_vec_new(module_t *m, type_t t, uint64_t len, lir_operand_t *target
     lir_operand_t *hash_dst = indirect_addr_operand(m, type_kind_new(TYPE_INT64), target, offsetof(n_vec_t, hash));
     lir_operand_t *allocator_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
                                                          offsetof(n_vec_t, allocator));
+    lir_operand_t *allocator_vtable_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
+                                                                offsetof(n_vec_t, allocator_vtable));
 
     OP_PUSH(lir_op_move(len_dst, int_operand(len)));
     OP_PUSH(lir_op_move(cap_dst, int_operand(len)));
     OP_PUSH(lir_op_move(elem_size_dst, int_operand(t.vec->element_type.storage_size)));
     OP_PUSH(lir_op_move(hash_dst, int_operand(type_hash(t))));
     OP_PUSH(lir_op_move(allocator_dst, int_operand(0)));
+    OP_PUSH(lir_op_move(allocator_vtable_dst, int_operand(0)));
 
     if (len == 0) {
         OP_PUSH(lir_op_move(data_dst, int_operand(0)));
@@ -612,12 +673,15 @@ linear_stack_vec_new(module_t *m, type_t t, uint64_t len, lir_operand_t *target)
     lir_operand_t *hash_dst = indirect_addr_operand(m, type_kind_new(TYPE_INT64), target, offsetof(n_vec_t, hash));
     lir_operand_t *allocator_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
                                                          offsetof(n_vec_t, allocator));
+    lir_operand_t *allocator_vtable_dst = indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), target,
+                                                                offsetof(n_vec_t, allocator_vtable));
 
     OP_PUSH(lir_op_move(len_dst, int_operand(len)));
     OP_PUSH(lir_op_move(cap_dst, int_operand(len)));
     OP_PUSH(lir_op_move(elem_size_dst, int_operand(t.vec->element_type.storage_size)));
     OP_PUSH(lir_op_move(hash_dst, int_operand(type_hash(t))));
     OP_PUSH(lir_op_move(allocator_dst, int_operand(0)));
+    OP_PUSH(lir_op_move(allocator_vtable_dst, int_operand(0)));
 
     if (len == 0) {
         OP_PUSH(lir_op_move(data_dst, int_operand(0)));
@@ -749,6 +813,91 @@ static lir_operand_t *linear_default_set(module_t *m, type_t t, lir_operand_t *t
     return target;
 }
 
+// a struct larger than this fills the zero defaults in runs of words, a smaller one field by field, which keeps the
+// fields whole for the scalar replacement of src/agg_opt.c (it takes at most 16 fields of at most 8 bytes)
+#define STRUCT_ZERO_FILL_MIN 128
+
+typedef enum {
+    ZERO_BYTE_FREE = 0, // padding: may be written or not
+    ZERO_BYTE_ZERO, // the default is zero
+    ZERO_BYTE_KEEP, // a value the literal gives, or a default that sets fields of its own (string, vec, ...)
+} zero_byte_t;
+
+/**
+ * The default of t at [target + base], as linear_default_operand writes it: the bytes that are zero are marked for
+ * linear_zero_runs, the other defaults (string, vec, ...) are written here and their bytes kept.
+ */
+static void linear_default_bytes(module_t *m, type_t t, lir_operand_t *target, int64_t base, uint8_t *bytes) {
+    if (is_clv_default_type(t) || (t.kind == TYPE_ARR && t.array->element_type.storage_kind == STORAGE_KIND_DIR)) {
+        memset(bytes + base, ZERO_BYTE_ZERO, t.storage_size);
+        return;
+    }
+    if (t.kind == TYPE_STRUCT) {
+        for (int i = 0; i < t.struct_->properties->length; ++i) {
+            struct_property_t *p = ct_list_value(t.struct_->properties, i);
+            linear_default_bytes(m, p->type, target, base + (int64_t) type_struct_offset(t.struct_, p->name), bytes);
+        }
+        return;
+    }
+    if (t.kind == TYPE_ARR) {
+        type_t element = t.array->element_type;
+        for (int i = 0; i < t.array->length; ++i) {
+            linear_default_bytes(m, element, target, base + i * element.storage_size, bytes);
+        }
+        return;
+    }
+    if (t.kind == TYPE_TUPLE) {
+        for (int i = 0; i < t.tuple->elements->length; ++i) {
+            type_t *element = ct_list_value(t.tuple->elements, i);
+            linear_default_bytes(m, *element, target, base + type_tuple_offset(t.tuple, i), bytes);
+        }
+        return;
+    }
+
+    memset(bytes + base, ZERO_BYTE_KEEP, t.storage_size);
+    lir_operand_t *dst = indirect_addr_operand(m, t, target, base);
+    if (t.storage_kind == STORAGE_KIND_IND) {
+        dst = lea_operand_pointer(m, dst);
+    }
+    linear_default_operand(m, t, dst);
+}
+
+/**
+ * Clears the runs of zero bytes, a word at a time where the run allows: [target + offset] the struct (aligned to
+ * align) takes. A run takes the padding around it too, never a byte that is kept: the struct is then written
+ * whole, which src/agg_opt.c needs to merge a copy of it. riscv64 only writes a word that is aligned to it.
+ */
+static void linear_zero_runs(module_t *m, lir_operand_t *target, uint8_t *bytes, int64_t size, int64_t align) {
+    int64_t widest = BUILD_ARCH == ARCH_RISCV64 ? (align < QWORD ? align : QWORD) : QWORD;
+    int64_t i = 0;
+    while (i < size) {
+        if (bytes[i] == ZERO_BYTE_KEEP) {
+            i++;
+            continue;
+        }
+        // [i, end): the bytes up to the next kept one, cleared when a zero one is among them
+        int64_t end = i;
+        bool zero = false;
+        while (end < size && bytes[end] != ZERO_BYTE_KEEP) {
+            zero = zero || bytes[end] == ZERO_BYTE_ZERO;
+            end++;
+        }
+        if (!zero) {
+            i = end;
+            continue;
+        }
+        while (i < end) {
+            int64_t width = widest;
+            while (width > 1 && (i % width != 0 || i + width > end)) {
+                width /= 2;
+            }
+            OP_PUSH(lir_op_new(LIR_OPCODE_CLV, NULL, NULL,
+                               indirect_addr_operand(m, type_kind_new(uint_kind_of(width)), target, i)));
+            i += width;
+        }
+    }
+}
+
 /**
  * @param m
  * @param t
@@ -762,6 +911,22 @@ static lir_operand_t *linear_struct_fill_default(module_t *m, type_t t, lir_oper
     assert(target);
     //    assert(target->assert_type == LIR_OPERAND_VAR);
     assert(t.kind == TYPE_STRUCT);
+
+    if (target->assert_type == LIR_OPERAND_VAR && t.storage_size > STRUCT_ZERO_FILL_MIN) {
+        uint8_t *bytes = calloc(t.storage_size, 1);
+        for (int i = 0; i < t.struct_->properties->length; ++i) {
+            struct_property_t *p = ct_list_value(t.struct_->properties, i);
+            int64_t offset = (int64_t) type_struct_offset(t.struct_, p->name);
+            if (exists && table_exist(exists, p->name)) {
+                memset(bytes + offset, ZERO_BYTE_KEEP, p->type.storage_size);
+            } else {
+                linear_default_bytes(m, p->type, target, offset, bytes);
+            }
+        }
+        linear_zero_runs(m, target, bytes, t.storage_size, t.align);
+        free(bytes);
+        return target;
+    }
 
     for (int i = 0; i < t.struct_->properties->length; ++i) {
         struct_property_t *p = ct_list_value(t.struct_->properties, i);
@@ -877,7 +1042,7 @@ static lir_operand_t *global_fn_symbol(module_t *m, ast_expr_t expr) {
 
     ast_ident *ident = expr.value;
     symbol_t *s = symbol_table_get(ident->literal);
-    assertf(s, "ident %s not declare");
+    assertf(s, "ident %s not declare", ident->literal);
     if (s->type != SYMBOL_FN) {
         return NULL;
     }
@@ -896,7 +1061,7 @@ static void linear_return_error(module_t *m, type_t error_type, lir_operand_t *v
     assert(c->errable_storage);
     lir_operand_t *errable = linear_errable_address(m);
     lir_operand_t *tag = indirect_addr_operand(m, type_kind_new(TYPE_UINT64), errable, 0);
-    char *end = label_ident_with_unique(".error.store.end");
+    char *end = lir_label_ident(m->current_closure, ".error.store.end");
     // A deferred error must not replace an error already being returned.
     OP_PUSH(lir_op_new(LIR_OPCODE_BEE, int_operand(hash_string(ERRABLE_ERROR_TAG)), tag, lir_label_operand(end, true)));
     linear_super_move(m, error_type, linear_errable_payload(m, errable, error_type), value);
@@ -958,20 +1123,22 @@ static void linear_rt_call_at(module_t *m, char *rt_call, lir_operand_t *result)
     push_rt_call(m, rt_call, result, 4, path_operand, fn_name_operand, line_operand, column_operand);
 }
 
-// A shared .n variable needs a GC cell. An address-taken .x scalar needs a
-// single stack slot so all reads and writes use the address captured by &x.
+// A shared .n variable needs a GC cell, which &x points into too. Another
+// address-taken scalar needs a single stack slot so all reads and writes use
+// the address captured by &x.
 static void linear_bind_local_storage(module_t *m, ast_var_decl_t *var_decl, bool is_param) {
-    symbol_t *s = symbol_table_get(var_decl->ident);
-    assertf(s, "ident %s not declare");
+    symbol_t *s = linear_symbol(m, var_decl->ident);
+    assertf(s, "ident %s not declare", var_decl->ident);
     assert(s->type == SYMBOL_VAR);
     ast_var_decl_t *symbol_var = s->ast_value;
 
-    if (symbol_var->address_taken) {
+    if (symbol_var->address_taken && !symbol_var->shared_capture) {
         type_array_t *cell = NEW(type_array_t);
         cell->element_type = symbol_var->type;
         cell->length = 1;
-        lir_operand_t *slot = temp_var_operand_with_alloc(m, type_new(TYPE_ARR, cell));
-        symbol_var->storage_ident = ((lir_var_t *) slot->value)->ident;
+        type_t cell_type = type_new(TYPE_ARR, cell);
+        lir_operand_t *slot = temp_var_operand_with_alloc(m, cell_type);
+        linear_set_storage(m, symbol_var, slot);
         lir_operand_t *dst = indirect_addr_operand(m, symbol_var->type, slot, 0);
         OP_PUSH(lir_op_move(dst, lir_var_operand(m, var_decl->ident)));
         return;
@@ -989,7 +1156,7 @@ static void linear_bind_local_storage(module_t *m, ast_var_decl_t *var_decl, boo
 
     // 由于数据在堆中分配，所以不需要调用 temp_var_operand_with_alloc 触发栈分配
     lir_operand_t *heap_operand = temp_var_operand(m, heap_type);
-    symbol_var->storage_ident = ((lir_var_t *) heap_operand->value)->ident;
+    linear_set_storage(m, symbol_var, heap_operand);
 
     lir_operand_t *temp_operand = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
 
@@ -1023,7 +1190,7 @@ static lir_operand_t *linear_var_decl(module_t *m, ast_var_decl_t *var_decl) {
 
     // 读取符号判断在堆上分配还是在栈上分配
     lir_var_t *var = target->value;
-    symbol_t *s = symbol_table_get(var->ident);
+    symbol_t *s = linear_symbol(m, var->ident);
     assert(s->type == SYMBOL_VAR);
     ast_var_decl_t *symbol_var = s->ast_value;
 
@@ -1055,10 +1222,20 @@ static lir_operand_t *linear_var_decl(module_t *m, ast_var_decl_t *var_decl) {
  */
 static lir_operand_t *linear_fn_value(module_t *m, ast_fndef_t *fndef, lir_operand_t *target);
 
+// an expression that names temp, a var of type t the compiler made
+static ast_expr_t *linear_temp_ident_expr(module_t *m, int line, int column, lir_operand_t *temp, type_t t) {
+    assert(temp->assert_type == LIR_OPERAND_VAR);
+    char *ident = ((lir_var_t *) temp->value)->ident;
+    linear_set_symbol(m, ident, t);
+    ast_expr_t *expr = ast_ident_expr(line, column, ident);
+    expr->type = t;
+    return expr;
+}
+
 static lir_operand_t *linear_ident(module_t *m, ast_expr_t expr, lir_operand_t *target) {
     ast_ident *ident = expr.value;
-    symbol_t *s = symbol_table_get(ident->literal);
-    assertf(s, "ident %s not declare");
+    symbol_t *s = linear_symbol(m, ident->literal);
+    assertf(s, "ident %s not declare", ident->literal);
 
     // an errset is its id, an immediate
     if (s->type == SYMBOL_ERRSET) {
@@ -1073,8 +1250,9 @@ static lir_operand_t *linear_ident(module_t *m, ast_expr_t expr, lir_operand_t *
     if (s->type == SYMBOL_VAR) {
         ast_var_decl_t *symbol_var = s->ast_value;
         if (s->is_local) {
-            if (symbol_var->storage_ident) {
-                lir_operand_t *src = lir_var_operand(m, symbol_var->storage_ident);
+            lir_var_t *storage = linear_storage(m, symbol_var);
+            if (storage) {
+                lir_operand_t *src = operand_new(LIR_OPERAND_VAR, lir_var_typed(storage->ident, storage->type));
                 if (symbol_var->type.storage_kind != STORAGE_KIND_IND) {
                     src = indirect_addr_operand(m, symbol_var->type, src, 0);
                 }
@@ -1435,6 +1613,25 @@ static void linear_ia_ptr_assign(module_t *m, ast_assign_stmt_t *stmt) {
     ast_unary_expr_t *unary_expr = stmt->left.value;
     assert(unary_expr->op == AST_OP_IA);
 
+    // *p = T{..} with p read without side effects: the literal is built where p points, as a field's is, and reads
+    // what it reads before it stores (linear_in_place), not into a temp copied after
+    int right_kind = stmt->right.assert_type;
+    bool literal = right_kind == AST_EXPR_STRUCT_NEW || right_kind == AST_EXPR_TUPLE_NEW ||
+                   right_kind == AST_EXPR_ARRAY_NEW;
+    if (literal && stmt->left.type.storage_kind == STORAGE_KIND_IND &&
+        !linear_need_barrier_ptr(m, stmt->left.type) && !linear_need_barrier_rtype(m, stmt->left.type) &&
+        !linear_expr_reads_memory(&unary_expr->operand)) {
+        lir_operand_t *ptr = linear_expr(m, unary_expr->operand, NULL);
+        // a var of the pointer, as a literal's builder takes its place
+        if (ptr->assert_type != LIR_OPERAND_VAR) {
+            lir_operand_t *ref = temp_var_operand(m, unary_expr->operand.type);
+            OP_PUSH(lir_op_move(ref, ptr));
+            ptr = ref;
+        }
+        linear_in_place(m, stmt->right, ptr);
+        return;
+    }
+
     // 右值可能是一个 struct_new, 但是这又有什么影响呢，你必须创造新的空间？
     lir_operand_t *src = linear_expr(m, stmt->right, NULL);
 
@@ -1479,10 +1676,10 @@ static void linear_ident_assign(module_t *m, ast_assign_stmt_t *stmt) {
     assert(stmt->left.type.kind > 0 && stmt->left.type.kind != TYPE_UNKNOWN);
 
     ast_ident *ident = stmt->left.value;
-    symbol_t *symbol = symbol_table_get_noref(ident->literal);
+    symbol_t *symbol = linear_symbol(m, ident->literal);
     if (symbol && symbol->type == SYMBOL_VAR) {
         ast_var_decl_t *var_decl = symbol->ast_value;
-        bool heap_value = (!m->is_x && var_decl->storage_ident) ||
+        bool heap_value = (var_decl->shared_capture && linear_storage(m, var_decl)) ||
                           (var_decl->type.storage_kind == STORAGE_KIND_IND && var_decl->type.in_heap);
         if (!symbol->is_local || heap_value) {
             linear_store(m, stmt->left.type, dst, src);
@@ -1523,12 +1720,10 @@ static void linear_tuple_destr(module_t *m, ast_tuple_destr_t *destr, lir_operan
             lir_operand_t *temp_var = temp_var_operand(m, element->type);
             OP_PUSH(lir_op_move(temp_var, element_src_operand));
 
-            char *ident = ((lir_var_t *) temp_var->value)->ident;
-
             ast_assign_stmt_t *assign_stmt = NEW(ast_assign_stmt_t);
             assign_stmt->left = *element;
-            assign_stmt->right = *ast_ident_expr(m->current_line, m->current_column, ident);
-            assign_stmt->right.type = element->type;
+            assign_stmt->right = *linear_temp_ident_expr(m, m->current_line, m->current_column, temp_var,
+                                                         element->type);
             linear_assign(m, assign_stmt);
         } else if (element->assert_type == AST_EXPR_TUPLE_DESTR) {
             ast_tuple_destr_t *tuple_destr = element->value;
@@ -1719,8 +1914,8 @@ static void linear_cond_jump(module_t *m, ast_expr_t *cond, lir_operand_t *label
                 linear_cond_jump(m, &binary_expr->left, label, jump_when);
                 linear_cond_jump(m, &binary_expr->right, label, jump_when);
             } else {
-                lir_operand_t *skip = lir_label_operand(label_ident_with_unique(
-                                                                short_value ? LOGICAL_OR_IDENT : LOGICAL_AND_IDENT),
+                lir_operand_t *skip = lir_label_operand(lir_label_ident(m->current_closure,
+                                                                        short_value ? LOGICAL_OR_IDENT : LOGICAL_AND_IDENT),
                                                         true);
                 linear_cond_jump(m, &binary_expr->left, skip, short_value);
                 linear_cond_jump(m, &binary_expr->right, label, jump_when);
@@ -1808,7 +2003,7 @@ static void linear_for_iterator(module_t *m, ast_for_iterator_stmt_t *ast) {
     lir_operand_t *cursor_operand = unique_var_operand(m, type_kind_new(TYPE_INT), ITERATOR_CURSOR);
     OP_PUSH(lir_op_move(cursor_operand, int_operand(-1))); // cursor 初始值 = --
 
-    char *for_start_ident = label_ident_with_unique(FOR_ITERATOR_IDENT);
+    char *for_start_ident = lir_label_ident(m->current_closure, FOR_ITERATOR_IDENT);
     char *for_update_ident = str_connect(for_start_ident, LABEL_UPDATE_SUFFIX);
     char *for_continue_ident = str_connect(for_start_ident, LABEL_CONTINUE_SUFFIX);
     char *for_end_ident = str_connect(for_start_ident, LABEL_END_SUFFIX);
@@ -1886,7 +2081,7 @@ static void linear_for_iterator(module_t *m, ast_for_iterator_stmt_t *ast) {
  * @param ast
  */
 static void linear_for_cond(module_t *m, ast_for_cond_stmt_t *ast) {
-    char *for_start_ident = label_ident_with_unique(FOR_COND_IDENT);
+    char *for_start_ident = lir_label_ident(m->current_closure, FOR_COND_IDENT);
     char *for_continue_ident = str_connect(for_start_ident, ".cont");
     char *for_cond_ident = str_connect(for_start_ident, ".cond");
     char *for_end_ident = str_connect(for_start_ident, ".end");
@@ -1914,7 +2109,7 @@ static void linear_for_cond(module_t *m, ast_for_cond_stmt_t *ast) {
 }
 
 static void linear_for_tradition(module_t *m, ast_for_tradition_stmt_t *ast) {
-    char *for_start_ident = label_ident_with_unique(FOR_TRADITION_IDENT);
+    char *for_start_ident = lir_label_ident(m->current_closure, FOR_TRADITION_IDENT);
     char *for_update_ident = str_connect(for_start_ident, ".up");
     char *for_continue_ident = str_connect(for_start_ident, ".cont");
     char *for_cond_ident = str_connect(for_start_ident, ".cond");
@@ -2007,7 +2202,7 @@ static void linear_return(module_t *m, ast_return_stmt_t *ast) {
 
 static void linear_if(module_t *m, ast_if_stmt_t *if_stmt) {
     // 编译 condition
-    char *if_label_ident = label_ident_with_unique(IF_IDENT);
+    char *if_label_ident = lir_label_ident(m->current_closure, IF_IDENT);
     char *end_label_ident = str_connect(if_label_ident, IF_END_IDENT);
     char *alternate_label_ident = str_connect(if_label_ident, IF_ALTERNATE_IDENT);
 
@@ -2037,7 +2232,7 @@ static void linear_if(module_t *m, ast_if_stmt_t *if_stmt) {
 }
 
 static void linear_select(module_t *m, ast_select_stmt_t *select_stmt) {
-    char *select_start_ident = label_ident_with_unique(SELECT_IDENT);
+    char *select_start_ident = lir_label_ident(m->current_closure, SELECT_IDENT);
     char *select_end_ident = str_connect(select_start_ident, LABEL_END_SUFFIX);
     OP_PUSH(lir_op_label(select_start_ident, true));
 
@@ -2154,7 +2349,7 @@ select_case_2.end:
 select_end:*/
     for (int i = 0; i < cases_count; ++i) {
         ast_select_case_t *select_case = select_stmt->cases->take[cases_map[i]];
-        char *handle_start_ident = label_ident_with_unique(str_connect(select_start_ident, CASE_HANDLE));
+        char *handle_start_ident = lir_label_ident(m->current_closure, str_connect(select_start_ident, CASE_HANDLE));
         lir_op_t *handle_start = lir_op_label(handle_start_ident, true);
         lir_op_t *handle_end = lir_op_label(str_connect(handle_start_ident, LABEL_END_SUFFIX), true);
 
@@ -2268,7 +2463,6 @@ static lir_operand_t *linear_call_impl(module_t *m, ast_expr_t expr, lir_operand
 
     assert(type_fn);
     assert(fn_target);
-
 
     // call 所有的参数都丢到 params 变量中
     for (int i = 0; i < type_fn->param_types->length; ++i) {
@@ -2389,7 +2583,7 @@ static lir_operand_t *linear_call_impl(module_t *m, ast_expr_t expr, lir_operand
 
     // 目标函数可能会产生错误才需要进行错误判断，并跳转到对应的 error label 或者 continue label
     if (is_errable_return(type_fn)) {
-        char *end = label_ident_with_unique(".result.value");
+        char *end = lir_label_ident(m->current_closure, ".result.value");
         OP_PUSH(lir_op_new(LIR_OPCODE_BNE, int_operand(hash_string(ERRABLE_ERROR_TAG)),
                            indirect_addr_operand(m, type_kind_new(TYPE_UINT64), temp, 0), lir_label_operand(end, true)));
         // an .n error gets a trace frame in each fn it passes through; an .x fn keeps no trace, so its
@@ -2418,7 +2612,7 @@ static lir_operand_t *linear_logical_or(module_t *m, ast_expr_t expr, lir_operan
     assert(expr.type.kind == TYPE_BOOL);
     // 编译 left, 如果 left 为 true,则直接返回 true
     ast_binary_expr_t *logical_expr = expr.value;
-    lir_operand_t *logic_end_operand = lir_label_operand(label_ident_with_unique(LOGICAL_OR_IDENT), true);
+    lir_operand_t *logic_end_operand = lir_label_operand(lir_label_ident(m->current_closure, LOGICAL_OR_IDENT), true);
 
     // xxx left -> result
     lir_operand_t *left_src = linear_expr(m, logical_expr->left, NULL);
@@ -2442,7 +2636,7 @@ static lir_operand_t *linear_logical_and(module_t *m, ast_expr_t expr, lir_opera
     // 编译 left, 如果 left 为 true,则直接返回 true
     ast_binary_expr_t *logical_expr = expr.value;
 
-    lir_operand_t *logic_end_operand = lir_label_operand(label_ident_with_unique(LOGICAL_AND_IDENT), true);
+    lir_operand_t *logic_end_operand = lir_label_operand(lir_label_ident(m->current_closure, LOGICAL_AND_IDENT), true);
 
     // xxx left -> result
     lir_operand_t *left_target = linear_expr(m, logical_expr->left, NULL);
@@ -3442,9 +3636,18 @@ static lir_operand_t *linear_is_expr(module_t *m, ast_expr_t expr, lir_operand_t
 
     uint64_t target_rtype_hash = type_hash(is_expr->target_type);
     if (is_expr->src->type.kind == TYPE_INTERFACE) {
+        // the hash of the rtype behind the vtable, as interface_is reads it, in place of the call
         lir_operand_t *interface_ptr = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
         OP_PUSH(lir_op_move(interface_ptr, src_operand));
-        push_rt_call(m, RT_CALL_INTERFACE_IS, target, 2, interface_ptr, int_operand(target_rtype_hash));
+        lir_operand_t *vtable = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
+        OP_PUSH(lir_op_move(vtable, indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), interface_ptr,
+                                                          offsetof(n_interface_t, vtable))));
+        lir_operand_t *rtype = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
+        OP_PUSH(lir_op_move(rtype, indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), vtable,
+                                                         offsetof(n_vtable_t, rtype))));
+        lir_operand_t *actual_hash =
+                indirect_addr_operand(m, type_kind_new(TYPE_INT64), rtype, offsetof(rtype_t, hash));
+        OP_PUSH(lir_op_new(LIR_OPCODE_SEE, int_operand(target_rtype_hash), actual_hash, target));
     } else if (is_expr->src->type.kind == TYPE_ANY) {
         lir_operand_t *any_ptr = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
         OP_PUSH(lir_op_move(any_ptr, src_operand));
@@ -3462,10 +3665,11 @@ static lir_operand_t *linear_is_expr(module_t *m, ast_expr_t expr, lir_operand_t
  * the vtable of a type as an interface: the rtype, then the method addresses in the order the
  * interface declares them. it is a global symbol whose addresses the linker fills in, so every
  * interface value can keep pointing at it. like a string literal, conversions with the same content
- * share one per module.
+ * share one per module, see closure_symbols_merge.
  */
 static char *linear_interface_vtable(module_t *m, ast_typedef_stmt_t *typedef_stmt, char *type_ident,
                                      uint64_t rtype_hash, type_interface_t *interface_type, char *impl_args_hash) {
+    struct sc_map_sv methods = typedef_stmt->method_table; // a lookup writes to the map, other closures read it too
     slice_t *fn_idents = slice_new();
     char *key = str_connect("v:", itoa(rtype_hash));
     for (int i = 0; i < interface_type->elements->length; ++i) {
@@ -3477,13 +3681,12 @@ static char *linear_interface_vtable(module_t *m, ast_typedef_stmt_t *typedef_st
         // 按照 union type 中的定义顺序写入
         char *fn_ident = str_connect_by(type_ident, interface_fn_type->fn_name, IMPL_CONNECT_IDENT);
 
-        ast_fndef_t *ast_fndef = sc_map_get_sv(&typedef_stmt->method_table, fn_ident);
+        ast_fndef_t *ast_fndef = sc_map_get_sv(&methods, fn_ident);
         assert(ast_fndef);
         if (ast_fndef->is_generics) {
             assert(impl_args_hash);
-            ast_fndef = table_get(ast_fndef->generics_hash_table, impl_args_hash);
-            assert(ast_fndef);
-            fn_ident = ast_fndef->symbol_name;
+            fn_ident = str_connect_by(ast_fndef->symbol_name, impl_args_hash, GEN_REWRITE_SEPARATOR);
+            ast_fndef = symbol_table_get(fn_ident)->ast_value;
         }
         symbol_t *fn_symbol = symbol_table_get(fn_ident);
         assert(fn_symbol);
@@ -3507,13 +3710,12 @@ static char *linear_interface_vtable(module_t *m, ast_typedef_stmt_t *typedef_st
         key = str_connect_by(key, fn_ident, ",");
     }
 
-    asm_global_symbol_t *vtable = table_get(m->global_symbol_table, key);
+    asm_global_symbol_t *vtable = table_get(m->current_closure->const_table, key);
     if (vtable) {
         return vtable->name;
     }
 
-    vtable = NEW(asm_global_symbol_t);
-    vtable->name = label_ident_with_prefix(m, "vtable");
+    vtable = closure_symbol_new(m->current_closure, key, true);
     vtable->size = sizeof(n_vtable_t) + fn_idents->count * POINTER_SIZE;
     vtable->alignment = POINTER_SIZE;
     vtable->value = mallocz(vtable->size);
@@ -3534,8 +3736,6 @@ static char *linear_interface_vtable(module_t *m, ast_typedef_stmt_t *typedef_st
         slice_push(vtable->relocs, fn_reloc);
     }
 
-    slice_push(m->current_closure->asm_symbols, vtable);
-    table_set(m->global_symbol_table, key, vtable);
     return vtable->name;
 }
 
@@ -3801,15 +4001,6 @@ static lir_operand_t *linear_as_expr(module_t *m, ast_expr_t expr, lir_operand_t
     }
 
     if (as_expr->target_type.kind == TYPE_INTERFACE) {
-        // infer lets .x convert only a pointer, so the value is boxed in .n only
-        lir_operand_t *interface_value;
-        if (as_expr->src.type.storage_kind == STORAGE_KIND_IND) {
-            interface_value = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
-            OP_PUSH(lir_op_move(interface_value, src_operand));
-        } else {
-            interface_value = lea_operand_pointer(m, src_operand);
-        }
-
         type_interface_t *interface_type = as_expr->target_type.interface;
         lir_operand_t *out_ptr = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
         lir_operand_t *out_src = target;
@@ -3838,6 +4029,27 @@ static lir_operand_t *linear_as_expr(module_t *m, ast_expr_t expr, lir_operand_t
         vtable_symbol->t = type_kind_new(TYPE_ANYPTR);
         lir_operand_t *vtable_ref = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
         OP_PUSH(lir_op_lea(vtable_ref, operand_new(LIR_OPERAND_SYMBOL_VAR, vtable_symbol)));
+
+        if (m->is_x) {
+            // the pointer .x converts is the value of the interface as it is: two stores, where the runtime call
+            // would copy it from memory
+            OP_PUSH(lir_op_move(indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), out_ptr,
+                                                      offsetof(n_interface_t, value)),
+                                src_operand));
+            OP_PUSH(lir_op_move(indirect_addr_operand(m, type_kind_new(TYPE_ANYPTR), out_ptr,
+                                                      offsetof(n_interface_t, vtable)),
+                                vtable_ref));
+            return target;
+        }
+
+        // infer lets .x convert only a pointer, so the value is boxed in .n only
+        lir_operand_t *interface_value;
+        if (as_expr->src.type.storage_kind == STORAGE_KIND_IND) {
+            interface_value = temp_var_operand(m, type_kind_new(TYPE_ANYPTR));
+            OP_PUSH(lir_op_move(interface_value, src_operand));
+        } else {
+            interface_value = lea_operand_pointer(m, src_operand);
+        }
 
         push_rt_call(m, RT_CALL_INTERFACE_CASTING, NULL, 3, out_ptr, vtable_ref, interface_value);
         return target;
@@ -3921,7 +4133,7 @@ static lir_operand_t *linear_as_expr(module_t *m, ast_expr_t expr, lir_operand_t
 static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operand_t *target) {
     ast_match_t *match_expr = expr.value;
 
-    char *match_start_ident = label_ident_with_unique(MATCH_IDENT);
+    char *match_start_ident = lir_label_ident(m->current_closure, MATCH_IDENT);
     char *match_end_ident = str_connect(match_start_ident, LABEL_END_SUFFIX);
 
     OP_PUSH(lir_op_label(match_start_ident, true));
@@ -3949,11 +4161,13 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
 
     SLICE_FOR(match_expr->cases) {
         // .@MATCH_79.case_handle_end
-        char *handle_start_ident = label_ident_with_unique(str_connect(match_start_ident, CASE_HANDLE));
+        char *handle_start_ident = lir_label_ident(m->current_closure, str_connect(match_start_ident, CASE_HANDLE));
         lir_op_t *handle_start = lir_op_label(handle_start_ident, true);
         lir_op_t *handle_end = lir_op_label(str_connect(handle_start_ident, LABEL_END_SUFFIX), true);
 
         ast_match_case_t *match_case = SLICE_VALUE(match_expr->cases);
+
+        slice_t *body = match_case->handle_body;
 
         // 最后一条分支不需要进行 check, 直接进入 handle body
         if (match_case->is_default || _i == match_expr->cases->count - 1) {
@@ -3961,34 +4175,35 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
         }
 
         for (int i = 0; i < match_case->cond_list->length; ++i) {
-            ast_expr_t *cond_expr = ct_list_value(match_case->cond_list, i);
+            // the default value of a struct field is one tree for all that use it, so the tree stays as it is
+            ast_expr_t cond_expr = *(ast_expr_t *) ct_list_value(match_case->cond_list, i);
 
             if (match_expr->subject) {
                 assert(subject_operand->assert_type == LIR_OPERAND_VAR);
-                lir_var_t *subject_var = subject_operand->value;
-                ast_expr_t *subject_new_expr = ast_ident_expr(cond_expr->line, cond_expr->column,
-                                                              subject_var->ident);
-                subject_new_expr->type = match_expr->subject->type;
+                ast_expr_t *subject_new_expr = linear_temp_ident_expr(m, cond_expr.line, cond_expr.column,
+                                                                      subject_operand, match_expr->subject->type);
 
                 // 不太好改写, 毕竟一个是 a, 一个是 b, 但是也不算难改写。提取 ident 即可
-                if (cond_expr->assert_type == AST_EXPR_IS) {
-                    ast_is_expr_t *cond = cond_expr->value;
+                if (cond_expr.assert_type == AST_EXPR_IS) {
+                    ast_is_expr_t *cond = NEW(ast_is_expr_t);
+                    *cond = *(ast_is_expr_t *) cond_expr.value;
                     cond->src = subject_new_expr;
-                    assert(cond_expr->type.kind == TYPE_BOOL);
+                    cond_expr.value = cond;
+                    assert(cond_expr.type.kind == TYPE_BOOL);
                 } else {
                     // eq expr
                     ast_binary_expr_t *binary_expr = NEW(ast_binary_expr_t);
                     binary_expr->op = AST_OP_EE; // ==
-                    binary_expr->left = *cond_expr;
+                    binary_expr->left = cond_expr;
                     binary_expr->right = *subject_new_expr;
 
-                    cond_expr->assert_type = AST_EXPR_BINARY;
-                    cond_expr->value = binary_expr;
-                    cond_expr->type = type_kind_new(TYPE_BOOL);
+                    cond_expr.assert_type = AST_EXPR_BINARY;
+                    cond_expr.value = binary_expr;
+                    cond_expr.type = type_kind_new(TYPE_BOOL);
                 }
             }
 
-            lir_operand_t *cond_target = linear_expr(m, *cond_expr, NULL);
+            lir_operand_t *cond_target = linear_expr(m, cond_expr, NULL);
             OP_PUSH(lir_op_new(LIR_OPCODE_BEE, bool_operand(true), cond_target, handle_start->output));
         }
 
@@ -3998,27 +4213,36 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
 
         if (match_expr->subject && match_expr->subject->assert_type == AST_CALL && match_case->insert_auto_as) {
             assert(match_case->handle_body->count > 0);
-            ast_stmt_t *as_stmt = match_case->handle_body->take[0];
+            body = slice_new();
+            slice_concat(body, match_case->handle_body);
+            ast_stmt_t *as_stmt = NEW(ast_stmt_t);
+            *as_stmt = *(ast_stmt_t *) body->take[0];
+            body->take[0] = as_stmt;
 
-            lir_var_t *subject_var = subject_operand->value;
-            ast_expr_t *new_src_expr = ast_ident_expr(as_stmt->line, as_stmt->column,
-                                                      subject_var->ident);
-            new_src_expr->type = match_expr->subject->type;
-
+            ast_expr_t *new_src_expr = linear_temp_ident_expr(m, as_stmt->line, as_stmt->column, subject_operand,
+                                                              match_expr->subject->type);
+            ast_as_expr_t *as_expr = NEW(ast_as_expr_t);
             if (as_stmt->assert_type == AST_STMT_VARDEF) {
-                ast_vardef_stmt_t *vardef_stmt = as_stmt->value;
-                ast_as_expr_t *as_expr = vardef_stmt->right->value;
-                as_expr->src = *new_src_expr;
-            } else if (as_stmt->assert_type == AST_STMT_VAR_TUPLE_DESTR) {
-                ast_var_tuple_def_stmt_t *var_tuple_def_stmt = as_stmt->value;
-                ast_as_expr_t *as_expr = var_tuple_def_stmt->right.value;
-                as_expr->src = *new_src_expr;
+                ast_vardef_stmt_t *vardef_stmt = NEW(ast_vardef_stmt_t);
+                *vardef_stmt = *(ast_vardef_stmt_t *) as_stmt->value;
+                ast_expr_t *right = NEW(ast_expr_t);
+                *right = *vardef_stmt->right;
+                *as_expr = *(ast_as_expr_t *) right->value;
+                right->value = as_expr;
+                vardef_stmt->right = right;
+                as_stmt->value = vardef_stmt;
             } else {
-                assert(false);
+                assert(as_stmt->assert_type == AST_STMT_VAR_TUPLE_DESTR);
+                ast_var_tuple_def_stmt_t *var_tuple_def_stmt = NEW(ast_var_tuple_def_stmt_t);
+                *var_tuple_def_stmt = *(ast_var_tuple_def_stmt_t *) as_stmt->value;
+                *as_expr = *(ast_as_expr_t *) var_tuple_def_stmt->right.value;
+                var_tuple_def_stmt->right.value = as_expr;
+                as_stmt->value = var_tuple_def_stmt;
             }
+            as_expr->src = *new_src_expr;
         }
 
-        linear_body(m, match_case->handle_body);
+        linear_body(m, body);
         // 只要运行了 exec， 就直接结束 case 而不是继续执行。
         OP_PUSH(lir_op_bal(match_end->output));
         // default 逻辑, 不需要添加 handle end, 其必定会进入 handle_expr, 然后退出 match
@@ -4037,7 +4261,7 @@ static lir_operand_t *linear_match_expr(module_t *m, ast_expr_t expr, lir_operan
 static lir_operand_t *linear_block_expr(module_t *m, ast_expr_t expr, lir_operand_t *target) {
     ast_block_expr_t *block_expr = expr.value;
 
-    char *block_start_label = label_ident_with_unique(BLOCK_IDENT);
+    char *block_start_label = lir_label_ident(m->current_closure, BLOCK_IDENT);
     char *block_end_ident = str_connect(block_start_label, LABEL_END_SUFFIX);
     lir_op_t *block_end_label = lir_op_label(block_end_ident, true);
 
@@ -4080,7 +4304,7 @@ static char *linear_panic_errset(ast_expr_t expr) {
 static lir_operand_t *linear_catch_expr(module_t *m, ast_expr_t expr, lir_operand_t *target) {
     ast_catch_t *catch_expr = expr.value;
     // 编译 expr, 有异常应该直接就跳转到 catch 了。
-    char *catch_start_label = label_ident_with_unique(CATCH_IDENT);
+    char *catch_start_label = lir_label_ident(m->current_closure, CATCH_IDENT);
     char *catch_end_ident = str_connect(catch_start_label, LABEL_END_SUFFIX);
 
     bool has_ret = expr.type.kind != TYPE_VOID;
@@ -4410,7 +4634,7 @@ static lir_operand_t *linear_ternary(module_t *m, ast_expr_t expr, lir_operand_t
     }
 
     // Generate unique labels for ternary expression
-    char *tern_ident = label_ident_with_unique(TERNARY_IDENT);
+    char *tern_ident = lir_label_ident(m->current_closure, TERNARY_IDENT);
     char *else_label = str_connect(tern_ident, "_ELSE");
     char *end_label = str_connect(tern_ident, "_END");
 
@@ -4494,8 +4718,8 @@ static lir_operand_t *linear_asm_reg(module_t *m, ast_expr_t *expr, type_t t) {
     LINEAR_ASSERTF(!m->current_closure->fndef->is_naked,
                    "register '%s' is outside the register table, not allowed in #naked asm", reg->name);
     char *ident = dsprintf("%s.asm.%s", m->current_closure->linkident, reg->name);
-    if (!symbol_table_get(ident)) {
-        symbol_table_set_var(ident, t, m);
+    if (!linear_symbol(m, ident)) {
+        linear_set_symbol(m, ident, t);
     }
     return lir_var_operand(m, ident);
 }
@@ -4539,7 +4763,7 @@ static lir_operand_t *linear_asm_operand(module_t *m, ast_expr_t *expr) {
         case AST_EXPR_ASM_MEM:
             return linear_asm_mem(m, expr, expr->type, 0);
         case AST_EXPR_IDENT: {
-            symbol_t *s = symbol_table_get(((ast_ident *) expr->value)->literal);
+            symbol_t *s = linear_symbol(m, ((ast_ident *) expr->value)->literal);
             if (s && s->type == SYMBOL_VAR && s->is_local) {
                 ast_var_decl_t *decl = s->ast_value;
                 return lir_var_operand(m, decl->ident);
@@ -4588,7 +4812,7 @@ static lir_operand_t *linear_asm_vector_part(module_t *m, ast_expr_t *expr, type
         case AST_EXPR_ASM_MEM:
             return linear_asm_mem(m, expr, part, k * bytes);
         case AST_EXPR_IDENT: {
-            symbol_t *s = symbol_table_get(((ast_ident *) expr->value)->literal);
+            symbol_t *s = linear_symbol(m, ((ast_ident *) expr->value)->literal);
             assert(s && s->type == SYMBOL_VAR);
             ast_var_decl_t *decl = s->ast_value;
             ident = decl->ident;
@@ -4605,8 +4829,8 @@ static lir_operand_t *linear_asm_vector_part(module_t *m, ast_expr_t *expr, type
     }
 
     char *part_ident = dsprintf("%s.part%d", ident, (int) k);
-    if (!symbol_table_get(part_ident)) {
-        symbol_table_set_var(part_ident, part, m);
+    if (!linear_symbol(m, part_ident)) {
+        linear_set_symbol(m, part_ident, part);
     }
     return lir_var_operand(m, part_ident);
 }
@@ -4828,7 +5052,7 @@ static void linear_asm_macro(module_t *m, ast_asm_inst_t *inst) {
     lir_raw_asm_t *raw = NEW(lir_raw_asm_t);
     raw->def = inst->macro;
     raw->arm = arm;
-    raw->m = m;
+    raw->m = c->fndef->module; // m is the copy of linear
     raw->rel_path = c->fndef->rel_path;
     raw->line = inst->line;
     raw->column = inst->column;
@@ -5021,17 +5245,12 @@ static void linear_body(module_t *m, slice_t *body) {
  * @param fndef
  * @return
  */
-static closure_t *linear_fndef(module_t *m, ast_fndef_t *fndef) {
+static void linear_fndef(module_t *m, closure_t *c) {
+    ast_fndef_t *fndef = c->fndef;
     // a module may consist of several source parts, so error paths follow the file declaring this fn
     if (fndef->rel_path) {
         m->rel_path = fndef->rel_path;
     }
-
-    // 创建 closure, 并写入到 m module 中
-    closure_t *c = lir_closure_new(fndef);
-    // 互相关联关系
-    m->current_closure = c;
-    c->module = m;
 
     c->end_label = str_connect(c->linkident, LABEL_END_SUFFIX);
     c->error_label = str_connect(c->linkident, LABEL_ERROR_SUFFIX);
@@ -5047,8 +5266,7 @@ static closure_t *linear_fndef(module_t *m, ast_fndef_t *fndef) {
         ast_var_decl_t *var_decl = ct_list_value(fndef->params, i);
         assert(var_decl->type.status == REDUCTION_STATUS_DONE);
 
-        lir_var_t *param = lir_var_new(m, var_decl->ident);
-        slice_push(params, param);
+        slice_push(params, lir_var_operand(m, var_decl->ident)->value);
     }
 
     // The concrete entry receives the address of its fields after the declared parameters.
@@ -5104,27 +5322,64 @@ static closure_t *linear_fndef(module_t *m, ast_fndef_t *fndef) {
     //    OP_PUSH(lir_op_safepoint());
     // lower 的时候需要进行特殊的处理(return_operand 为了让 ssa use-def 链条完整)
     OP_PUSH(lir_op_new(LIR_OPCODE_FN_END, NULL, NULL, NULL));
-
-    return c;
 }
 
-/**
- * @param c
- * @param ast
- * @return
- */
-void linear(module_t *m) {
-    m->current_line = 0;
-    m->current_column = 0;
+typedef struct {
+    closure_task_t *tasks;
+    ast_fndef_t **fndefs;
+} linear_t;
 
-    for (int i = 0; i < m->ast_fndefs->count; ++i) {
-        ast_fndef_t *fndef = m->ast_fndefs->take[i];
-        if (fndef->is_tpl) {
-            continue;
+static void linear_pass(void *ctx, closure_t *c) {
+    module_t *m = c->module;
+    m->current_line = c->fndef->line; // of what no statement stands for, such as a wrapper the compiler made
+    m->current_column = c->fndef->column;
+    linear_fndef(m, c);
+}
+
+static void linear_run(void *ctx, int i) {
+    linear_t *l = ctx;
+    closure_t *c = lir_closure_new(l->fndefs[i]);
+    c->id = i;
+    c->new_rtype_aggs = slice_new();
+    l->tasks[i].closure = c;
+    closure_task_run(&l->tasks[i], linear_pass, NULL);
+}
+
+void linear(slice_t *modules) {
+    int cap = 0;
+    SLICE_FOR(modules) {
+        cap += ((module_t *) SLICE_VALUE(modules))->ast_fndefs->count;
+    }
+    linear_t l = {
+            .tasks = mallocz(sizeof(closure_task_t) * (cap + 1)),
+            .fndefs = mallocz(sizeof(ast_fndef_t *) * (cap + 1)),
+    };
+    int n = 0;
+    SLICE_FOR(modules) {
+        module_t *m = SLICE_VALUE(modules);
+        for (int j = 0; j < m->ast_fndefs->count; ++j) {
+            ast_fndef_t *fndef = m->ast_fndefs->take[j];
+            if (fndef->is_tpl) {
+                continue;
+            }
+            assert(fndef->module == m);
+            l.tasks[n].module = m;
+            l.fndefs[n++] = fndef;
         }
+    }
 
-        closure_t *closure = linear_fndef(fndef->module, fndef);
-        assert(m == closure->module);
-        slice_push(m->closures, closure);
+    ct_rtype_frozen = true;
+    parallel_for(n, linear_run, &l);
+    ct_rtype_frozen = false;
+
+    for (int i = 0; i < n; ++i) {
+        closure_task_t *t = &l.tasks[i];
+        int names = closure_task_finish(t);
+        closure_symbols_merge(t->module, t->closure, t->first_name, t->first_name + names);
+        SLICE_FOR(t->closure->new_rtype_aggs) {
+            stack_agg_mark(t->closure, SLICE_VALUE(t->closure->new_rtype_aggs));
+        }
+        t->closure->new_rtype_aggs = NULL;
+        slice_push(t->module->closures, t->closure);
     }
 }

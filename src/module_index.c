@@ -18,6 +18,7 @@
  */
 static table_t *package_unit_table = NULL;
 static table_t *module_display_table = NULL;
+static table_t *source_table = NULL; // path -> char*, the files the scan of a package has read
 
 typedef struct {
     char *path; // absolute path
@@ -211,6 +212,10 @@ static bool header_skip_inline_ws(const char **p, const char *end, int *line, in
 
         break;
     }
+    if (!source_table) {
+        source_table = table_new();
+    }
+    table_set(source_table, source_path, source);
 
     return true;
 }
@@ -315,7 +320,7 @@ static void module_source_read_header(char *source_path, char *diag_path, char *
             dump_global_errorf(diag_path, label_line, label_col, "unknown file label '%s'", label);
             free(label);
             *active_out = false;
-            goto done;
+            return;
         }
         free(label);
 
@@ -367,13 +372,13 @@ static void module_source_read_header(char *source_path, char *diag_path, char *
             }
             free(next_label);
             *active_out = false;
-            goto done;
+            return;
         }
     }
 
     size_t mod_len = strlen(MOD_DECL_IDENT);
     if ((size_t) (src_end - p) < mod_len || strncmp(p, MOD_DECL_IDENT, mod_len) != 0) {
-        goto done;
+        return;
     }
 
     const char *cursor = p + mod_len;
@@ -382,11 +387,11 @@ static void module_source_read_header(char *source_path, char *diag_path, char *
 
     // mod must be followed by a space or tab, otherwise this is just an identifier starting with mod
     if (cursor >= src_end || (*cursor != ' ' && *cursor != '\t')) {
-        goto done;
+        return;
     }
 
     if (!header_skip_inline_ws(&cursor, src_end, &cur_line, &cur_col)) {
-        goto done;
+        return;
     }
 
     const char *ident_start = cursor;
@@ -395,16 +400,13 @@ static void module_source_read_header(char *source_path, char *diag_path, char *
     }
 
     if (cursor == ident_start) {
-        goto done;
+        return;
     }
 
     size_t length = (size_t) (cursor - ident_start);
     char *mod_ident = mallocz(length + 1);
     memcpy(mod_ident, ident_start, length);
     *mod_ident_out = mod_ident;
-
-done:
-    free(source);
 }
 
 bool module_source_is_active(char *source_path, char *diag_path) {
@@ -673,6 +675,12 @@ static void package_unit_build(package_unit_t *pu) {
 void package_unit_reset() {
     package_unit_table = NULL;
     module_display_table = NULL;
+    source_table = NULL;
+}
+
+char *module_source_read(char *source_path) {
+    char *source = source_table ? table_get(source_table, source_path) : NULL;
+    return source ? source : file_read(source_path);
 }
 
 package_unit_t *package_unit_load(char *package_dir, toml_table_t *package_conf) {

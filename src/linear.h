@@ -9,7 +9,8 @@
 
 typedef lir_operand_t *(*linear_expr_fn)(module_t *m, ast_expr_t expr, lir_operand_t *target);
 
-void linear(module_t *m);
+// the lir of every fn of the modules, on all cores: m->ast_fndefs -> m->closures
+void linear(slice_t *modules);
 
 static void linear_body(module_t *m, slice_t *body);
 

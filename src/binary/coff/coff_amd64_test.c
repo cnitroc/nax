@@ -543,6 +543,7 @@ static bool coff_amd64_test_unwind_object(void) {
                           COFF_WRITER_OK);
     COFF_AMD64_TEST_CHECK(error[0] == '\0');
     COFF_AMD64_TEST_CHECK(closure.text_count == 50U);
+    callers_collect(&closures);
     COFF_AMD64_TEST_CHECK(ct_caller_list->length == 1U);
     caller_t *caller = ct_list_value(ct_caller_list, 0U);
     COFF_AMD64_TEST_CHECK(caller != NULL);

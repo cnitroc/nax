@@ -38,6 +38,7 @@ char USE_LD[1024] = "";
 char LDFLAGS[1024] = "";
 
 bool VERBOSE = false; // 是否开启 verbose 模式
+bool KEEP_LIR = false;
 
 // test mode
 bool BUILD_TEST = false;

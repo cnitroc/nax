@@ -3,7 +3,8 @@
 #include "types.h"
 #include "utils/helper.h"
 
-ast_fndef_t *ast_copy_global = NULL;
+// the global fn being copied, its local fns become children of the copy
+static _Thread_local ast_fndef_t *ast_copy_global = NULL;
 
 static slice_t *ast_body_copy(module_t *m, slice_t *body);
 
@@ -1065,6 +1066,7 @@ ast_fndef_t *ast_fndef_copy(module_t *m, ast_fndef_t *temp) {
     fndef->is_generics = false;
     fndef->global_parent = NULL;
     fndef->pending_where_params = NULL;
+    fndef->infer = (infer_fn_t) {0};
 
     if (fndef->is_local) {
         assert(ast_copy_global);

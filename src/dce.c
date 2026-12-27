@@ -4,72 +4,106 @@
 
 #include "src/cfg.h"
 #include "src/lir.h"
+#include "src/parallel.h"
 #include "src/ssa.h"
 #include "src/symbol/symbol.h"
 #include "utils/table.h"
 
+// what the ops of a closure name
+typedef struct {
+    int *fns; // the numbers of the closures
+    int *data; // the numbers of the asm symbols
+    int fn_count;
+    int fn_cap;
+    int data_count;
+    int data_cap;
+} dce_refs_t;
+
 // one dce pass: the closures and the asm symbols of every module, and what is live
 typedef struct {
     int count;
-    closure_t **closures;
+    closure_task_t *tasks;
+    dce_refs_t *refs;
     bool *live;
     table_t *fn_index; // linkident and symbol_name -> index + 1
 
-    table_t *data_index; // asm symbol name -> asm_global_symbol_t*
-    table_t *data_live; // asm symbol name -> 1
+    int data_count;
+    int data_cap;
+    asm_global_symbol_t **data;
+    bool *data_live;
+    table_t *data_index; // asm symbol name -> index + 1
 
-    slice_t *work; // closure_t*, live and not scanned yet
+    int *work; // the closures that are live and not looked at yet
+    int work_count;
+
+    int *dead; // the closures no other one needs
+    int dead_count;
 } dce_t;
 
-static void dce_mark_fn(dce_t *d, char *name) {
-    intptr_t k = (intptr_t) table_get(d->fn_index, name);
-    if (k == 0 || d->live[k - 1]) {
-        return;
+static void dce_ref(int **list, int *count, int *cap, int k) {
+    if (*count == *cap) {
+        *cap = *cap ? *cap * 2 : 16;
+        *list = realloc(*list, *cap * sizeof(int));
     }
-    d->live[k - 1] = true;
-    slice_push(d->work, d->closures[k - 1]);
+    (*list)[(*count)++] = k;
 }
 
-static void dce_mark_data(dce_t *d, char *name) {
-    asm_global_symbol_t *symbol = table_get(d->data_index, name);
-    if (!symbol || table_exist(d->data_live, name)) {
+static void dce_mark_fn(dce_t *d, int k) {
+    if (!d->live[k]) {
+        d->live[k] = true;
+        d->work[d->work_count++] = k;
+    }
+}
+
+static void dce_mark_data(dce_t *d, int k) {
+    if (d->data_live[k]) {
         return;
     }
-    table_set(d->data_live, name, (void *) 1);
+    d->data_live[k] = true;
 
     // a vtable: every method in it can be called through an interface value
+    asm_global_symbol_t *symbol = d->data[k];
     for (int i = 0; symbol->relocs && i < symbol->relocs->count; ++i) {
         asm_global_reloc_t *reloc = symbol->relocs->take[i];
-        if (reloc->is_fn) {
-            dce_mark_fn(d, reloc->name);
-        } else {
-            dce_mark_data(d, reloc->name);
+        int to = table_count(reloc->is_fn ? d->fn_index : d->data_index, reloc->name);
+        if (to && reloc->is_fn) {
+            dce_mark_fn(d, to - 1);
+        } else if (to) {
+            dce_mark_data(d, to - 1);
         }
     }
 }
 
-static void dce_operand(dce_t *d, lir_operand_t *operand) {
+static void dce_operand(dce_t *d, dce_refs_t *refs, lir_operand_t *operand) {
     if (!operand) {
         return;
     }
 
     switch (operand->assert_type) {
-        case LIR_OPERAND_SYMBOL_LABEL:
-            dce_mark_fn(d, ((lir_symbol_label_t *) operand->value)->ident);
+        case LIR_OPERAND_SYMBOL_LABEL: {
+            int k = table_count(d->fn_index, ((lir_symbol_label_t *) operand->value)->ident);
+            if (k) {
+                dce_ref(&refs->fns, &refs->fn_count, &refs->fn_cap, k - 1);
+            }
             return;
-        case LIR_OPERAND_SYMBOL_VAR:
-            dce_mark_data(d, ((lir_symbol_var_t *) operand->value)->ident);
+        }
+        case LIR_OPERAND_SYMBOL_VAR: {
+            int k = table_count(d->data_index, ((lir_symbol_var_t *) operand->value)->ident);
+            if (k) {
+                dce_ref(&refs->data, &refs->data_count, &refs->data_cap, k - 1);
+            }
             return;
+        }
         case LIR_OPERAND_INDIRECT_ADDR: {
             lir_indirect_addr_t *addr = operand->value;
-            dce_operand(d, addr->base);
-            dce_operand(d, addr->index);
+            dce_operand(d, refs, addr->base);
+            dce_operand(d, refs, addr->index);
             return;
         }
         case LIR_OPERAND_ARGS: {
             slice_t *args = operand->value;
             for (int i = 0; i < args->count; ++i) {
-                dce_operand(d, args->take[i]);
+                dce_operand(d, refs, args->take[i]);
             }
             return;
         }
@@ -78,46 +112,81 @@ static void dce_operand(dce_t *d, lir_operand_t *operand) {
     }
 }
 
-static void dce_scan(dce_t *d, closure_t *c) {
-    LINKED_FOR(c->operations) {
+static void dce_scan(void *ctx, int i) {
+    dce_t *d = ctx;
+    LINKED_FOR(d->tasks[i].closure->operations) {
         lir_op_t *op = LINKED_VALUE();
-        dce_operand(d, op->first);
-        dce_operand(d, op->second);
-        dce_operand(d, op->addend);
-        dce_operand(d, op->output);
+        if (op->code == LIR_OPCODE_LABEL) {
+            continue; // names itself
+        }
+        dce_operand(d, &d->refs[i], op->first);
+        dce_operand(d, &d->refs[i], op->second);
+        dce_operand(d, &d->refs[i], op->addend);
+        dce_operand(d, &d->refs[i], op->output);
     }
 }
 
 static void dce_index_data(dce_t *d, slice_t *symbols) {
-    for (int i = 0; i < symbols->count; ++i) {
+    for (int i = 0; symbols && i < symbols->count; ++i) {
         asm_global_symbol_t *symbol = symbols->take[i];
-        table_set(d->data_index, symbol->name, symbol);
+        if (d->data_count == d->data_cap) {
+            d->data_cap = d->data_cap ? d->data_cap * 2 : 1024;
+            d->data = realloc(d->data, d->data_cap * sizeof(asm_global_symbol_t *));
+        }
+        d->data[d->data_count++] = symbol;
+        table_set(d->data_index, symbol->name, (void *) (intptr_t) d->data_count);
     }
 }
 
-void dce_modules(slice_t *modules) {
-    dce_t d = {0};
-    for (int i = 0; i < modules->count; ++i) {
-        module_t *m = modules->take[i];
-        d.count += m->closures->count;
+// the symbols something live needs, into out
+static void dce_live_data(dce_t *d, slice_t *symbols, slice_t *out) {
+    for (int i = 0; symbols && i < symbols->count; ++i) {
+        asm_global_symbol_t *symbol = symbols->take[i];
+        if (d->data_live[table_count(d->data_index, symbol->name) - 1]) {
+            slice_push(out, symbol);
+        }
     }
+}
+
+// the checks the backend makes are errors of the program, a fn nothing calls has them too: cfg finds a missing return
+// or match result, ssa an asm register read before it is written. A callee inlined everywhere must fail here, its
+// clones in the callers would trip over the missing value first
+static void dce_check(void *ctx, closure_t *c) {
+    (void) ctx;
+    if (c->fndef->rel_path) {
+        c->module->rel_path = c->fndef->rel_path;
+    }
+    cfg(c);
+    if (c->fndef->is_asm) {
+        ssa(c);
+    }
+}
+
+static void dce_check_run(void *ctx, int i) {
+    dce_t *d = ctx;
+    closure_task_run(&d->tasks[d->dead[i]], dce_check, NULL);
+}
+
+void dce_modules(slice_t *modules, bool final) {
+    dce_t d = {0};
+    d.tasks = closure_tasks_new(modules, &d.count);
     if (d.count == 0) {
         return;
     }
 
-    d.closures = calloc(d.count, sizeof(closure_t *));
+    d.refs = calloc(d.count, sizeof(dce_refs_t));
     d.live = calloc(d.count, sizeof(bool));
+    d.work = calloc(d.count, sizeof(int));
+    d.dead = calloc(d.count, sizeof(int));
     d.fn_index = table_new();
     d.data_index = table_new();
-    d.data_live = table_new();
-    d.work = slice_new();
 
     int k = 0;
     for (int i = 0; i < modules->count; ++i) {
         module_t *m = modules->take[i];
+        dce_index_data(&d, m->dce_symbols);
         for (int j = 0; j < m->closures->count; ++j) {
             closure_t *c = m->closures->take[j];
-            d.closures[k] = c;
             // calls name the linkident; a closure env entry is named by symbol_name
             table_set(d.fn_index, c->linkident, (void *) (intptr_t) (k + 1));
             if (c->fndef->symbol_name && !table_exist(d.fn_index, c->fndef->symbol_name)) {
@@ -127,30 +196,47 @@ void dce_modules(slice_t *modules) {
             k++;
         }
     }
+    d.data_live = calloc(d.data_count + 1, sizeof(bool));
 
     // roots: the entry, and every fn something outside the nax code may call by name. build_assembler emits a
-    // #linkid fn only when nax code names it somewhere (ref_count), dead code included: such a fn stays
+    // #linkid fn only when nax code names it somewhere (is_used), dead code included: such a fn stays
     for (int i = 0; i < d.count; ++i) {
-        closure_t *c = d.closures[i];
+        closure_t *c = d.tasks[i].closure;
         bool root = str_equal(c->linkident, FN_MAIN_LINKID);
         if (!root && c->fndef->linkid) {
             symbol_t *s = symbol_table_get_noref(c->fndef->symbol_name);
-            root = s && s->ref_count > 0;
+            root = s && s->is_used;
         }
-        if (root && !d.live[i]) {
-            d.live[i] = true;
-            slice_push(d.work, c);
+        if (root) {
+            dce_mark_fn(&d, i);
         }
     }
 
-    while (d.work->count > 0) {
-        closure_t *c = d.work->take[--d.work->count];
-        dce_scan(&d, c);
+    parallel_for(d.count, dce_scan, &d);
+    while (d.work_count > 0) {
+        dce_refs_t *refs = &d.refs[d.work[--d.work_count]];
+        for (int i = 0; i < refs->fn_count; ++i) {
+            dce_mark_fn(&d, refs->fns[i]);
+        }
+        for (int i = 0; i < refs->data_count; ++i) {
+            dce_mark_data(&d, refs->data[i]);
+        }
     }
+
+    for (int i = 0; i < d.count; ++i) {
+        if (!d.live[i]) {
+            d.dead[d.dead_count++] = i;
+        }
+    }
+    parallel_for(d.dead_count, dce_check_run, &d);
 
     k = 0;
     for (int i = 0; i < modules->count; ++i) {
         module_t *m = modules->take[i];
+
+        // the asm symbols of removed closures stay while live code may reference them
+        slice_t *symbols = slice_new();
+        dce_live_data(&d, m->dce_symbols, symbols);
 
         slice_t *closures = slice_new();
         for (int j = 0; j < m->closures->count; ++j, ++k) {
@@ -159,30 +245,17 @@ void dce_modules(slice_t *modules) {
                 slice_push(closures, c);
                 continue;
             }
-
-            // the checks the backend makes are errors of the program, a fn nothing calls has them too: cfg finds a
-            // missing return or match result, ssa an asm register read before it is written. A callee inlined
-            // everywhere must fail here, its clones in the callers would trip over the missing value first
-            char *rel_path = m->rel_path;
-            if (c->fndef->rel_path) {
-                m->rel_path = c->fndef->rel_path;
-            }
-            cfg(c);
-            if (c->fndef->is_asm) {
-                ssa(c);
-            }
-            m->rel_path = rel_path;
-            // assembled with the global vars of the module while live code references it, see build_assembler
-            for (int s = 0; s < c->asm_symbols->count; ++s) {
-                asm_global_symbol_t *symbol = c->asm_symbols->take[s];
-                if (table_exist(d.data_live, symbol->name)) {
-                    slice_push(m->asm_global_symbols, symbol);
-                }
-            }
+            m->var_unique_count += closure_task_finish(&d.tasks[k]);
+            dce_live_data(&d, c->asm_symbols, symbols);
         }
         m->closures = closures;
-    }
 
-    free(d.closures);
-    free(d.live);
+        if (final) {
+            // assembled with the global vars of the module, see build_assembler
+            slice_concat(m->asm_global_symbols, symbols);
+            m->dce_symbols = NULL;
+        } else {
+            m->dce_symbols = symbols;
+        }
+    }
 }

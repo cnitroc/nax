@@ -5,19 +5,22 @@
 #include <string.h>
 
 /**
- * A register and its narrower views share one key: the register file and the hardware index. Registers
- * the allocator never hands out, such as fp and sp, get keys of their own as well.
+ * A register and its narrower views share one entry: the register file and the hardware index. Registers
+ * the allocator never hands out, such as fp and sp, get entries of their own as well.
  */
-static char *reg_key(reg_t *reg) {
-    static char buf[24];
+static schedule_reg_t *schedule_reg(schedule_ctx_t *ctx, reg_t *reg) {
     int index = reg->index;
     // ah, ch, dh and bh are encoded as 4..7, but they are the second byte of rax, rcx, rdx and rbx
-    if (strcmp(reg->name, "ah") == 0 || strcmp(reg->name, "ch") == 0 || strcmp(reg->name, "dh") == 0 ||
-        strcmp(reg->name, "bh") == 0) {
+    if (index >= 4 && index <= 7 &&
+        (strcmp(reg->name, "ah") == 0 || strcmp(reg->name, "ch") == 0 || strcmp(reg->name, "dh") == 0 ||
+         strcmp(reg->name, "bh") == 0)) {
         index -= 4;
     }
-    snprintf(buf, sizeof(buf), "_reg_%c%d", (reg->flag & FLAG(LIR_FLAG_ALLOC_FLOAT)) ? 'f' : 'i', index);
-    return buf;
+    schedule_reg_t *r = &ctx->regs[(reg->flag & FLAG(LIR_FLAG_ALLOC_FLOAT)) != 0][index];
+    if (r->segment != ctx->segment) {
+        *r = (schedule_reg_t) {.segment = ctx->segment};
+    }
+    return r;
 }
 
 /**
@@ -155,7 +158,7 @@ static int schedule_compute_latency(lir_op_t *op) {
         case ARM64_OPCODE_FRINTZ:
         case ARM64_OPCODE_FRINTA:
             return 3;
-        case ARM64_OPCODE_FSQRT:
+        case LIR_OPCODE_FSQRT:
             return 12;
 
         // 取负
@@ -293,10 +296,11 @@ schedule_score_t schedule_compute_score(lir_op_t *op) {
 /**
  * 创建调度节点
  */
-static schedule_node_t *schedule_node_new(lir_op_t *op, linked_node *node, int id) {
+static schedule_node_t *schedule_node_new(lir_op_t *op, linked_node *node, int segment, int id) {
     schedule_node_t *sn = NEW(schedule_node_t);
     sn->op = op;
     sn->node = node;
+    sn->segment = segment;
     sn->score = schedule_compute_score(op);
     sn->dep_count = 0;
     sn->successors = slice_new();
@@ -388,8 +392,8 @@ static void schedule_build_deps(closure_t *c, schedule_ctx_t *ctx) {
         slice_t *uses = extract_var_operands(op, FLAG(LIR_FLAG_USE));
         for (int j = 0; j < uses->count; j++) {
             lir_var_t *var = uses->take[j];
-            schedule_node_t *def_node = table_get(ctx->var_def_table, var->ident);
-            if (def_node && def_node != node) {
+            schedule_node_t *def_node = var_map_get(ctx->var_defs, var);
+            if (def_node && def_node->segment == ctx->segment && def_node != node) {
                 schedule_add_dep(def_node, node);
             }
         }
@@ -399,7 +403,7 @@ static void schedule_build_deps(closure_t *c, schedule_ctx_t *ctx) {
         slice_t *defs = extract_var_operands(op, FLAG(LIR_FLAG_DEF));
         for (int j = 0; j < defs->count; j++) {
             lir_var_t *var = defs->take[j];
-            table_set(ctx->var_def_table, var->ident, node);
+            var_map_set(ctx->var_defs, var, node);
         }
         slice_free(defs);
 
@@ -410,7 +414,7 @@ static void schedule_build_deps(closure_t *c, schedule_ctx_t *ctx) {
 
         // 3.1 RAW: 当前指令使用的寄存器必须先被定义
         for (int j = 0; j < reg_uses->count; j++) {
-            schedule_node_t *def_node = table_get(ctx->reg_def_table, reg_key(reg_uses->take[j]));
+            schedule_node_t *def_node = schedule_reg(ctx, reg_uses->take[j])->def;
             if (def_node && def_node != node) {
                 schedule_add_dep(def_node, node); // RAW 依赖
             }
@@ -418,13 +422,13 @@ static void schedule_build_deps(closure_t *c, schedule_ctx_t *ctx) {
 
         // 3.2 WAW 和 WAR: 当前指令定义的寄存器, after the last def and after every use since that def
         for (int j = 0; j < reg_defs->count; j++) {
-            char *key = reg_key(reg_defs->take[j]);
-            schedule_node_t *last_def = table_get(ctx->reg_def_table, key);
+            schedule_reg_t *reg = schedule_reg(ctx, reg_defs->take[j]);
+            schedule_node_t *last_def = reg->def;
             if (last_def && last_def != node) {
                 schedule_add_dep(last_def, node);
             }
 
-            slice_t *readers = table_get(ctx->reg_use_table, key);
+            slice_t *readers = reg->readers;
             for (int k = 0; readers && k < readers->count; k++) {
                 if (readers->take[k] != node) {
                     schedule_add_dep(readers->take[k], node);
@@ -434,18 +438,16 @@ static void schedule_build_deps(closure_t *c, schedule_ctx_t *ctx) {
 
         // 3.3 record this op: a def starts a new list of readers
         for (int j = 0; j < reg_defs->count; j++) {
-            char *key = strdup(reg_key(reg_defs->take[j]));
-            table_set(ctx->reg_def_table, key, node);
-            table_set(ctx->reg_use_table, key, slice_new());
+            schedule_reg_t *reg = schedule_reg(ctx, reg_defs->take[j]);
+            reg->def = node;
+            reg->readers = NULL;
         }
         for (int j = 0; j < reg_uses->count; j++) {
-            char *key = strdup(reg_key(reg_uses->take[j]));
-            slice_t *readers = table_get(ctx->reg_use_table, key);
-            if (!readers) {
-                readers = slice_new();
-                table_set(ctx->reg_use_table, key, readers);
+            schedule_reg_t *reg = schedule_reg(ctx, reg_uses->take[j]);
+            if (!reg->readers) {
+                reg->readers = slice_new();
             }
-            slice_push(readers, node);
+            slice_push(reg->readers, node);
         }
         slice_free(reg_uses);
         slice_free(reg_defs);
@@ -453,11 +455,10 @@ static void schedule_build_deps(closure_t *c, schedule_ctx_t *ctx) {
         // 4. 内存依赖: 保持内存操作的相对顺序
         bool is_mem_op = schedule_is_mem_read(op) || schedule_is_mem_write(op);
         if (is_mem_op) {
-            schedule_node_t *last_mem = table_get(ctx->last_mem_op, "_last_mem_");
-            if (last_mem && last_mem != node) {
-                schedule_add_dep(last_mem, node);
+            if (ctx->last_mem) {
+                schedule_add_dep(ctx->last_mem, node);
             }
-            table_set(ctx->last_mem_op, "_last_mem_", node);
+            ctx->last_mem = node;
         }
     }
 }
@@ -544,7 +545,7 @@ static void schedule_execute(schedule_ctx_t *ctx) {
 /**
  * 对单个 segment（固定指令之间的间隙）进行调度
  */
-static void schedule_segment(closure_t *c, basic_block_t *block, slice_t *segment_ops, slice_t *result) {
+static void schedule_segment(closure_t *c, schedule_ctx_t *ctx, slice_t *segment_ops, slice_t *result) {
     // segment 太小，不需要调度，直接添加到结果
     if (segment_ops->count <= 2) {
         for (int i = 0; i < segment_ops->count; i++) {
@@ -554,35 +555,31 @@ static void schedule_segment(closure_t *c, basic_block_t *block, slice_t *segmen
     }
 
     // 初始化上下文
-    schedule_ctx_t ctx;
-    ctx.block = block;
-    ctx.nodes = slice_new();
-    ctx.ready = slice_new();
-    ctx.result = slice_new();
-    ctx.var_def_table = table_new();
-    ctx.last_mem_op = table_new();
-    ctx.reg_def_table = table_new();
-    ctx.reg_use_table = table_new();
+    ctx->nodes->count = 0;
+    ctx->ready->count = 0;
+    ctx->result->count = 0;
+    ctx->last_mem = NULL;
+    ctx->segment++;
 
     // 收集 segment 内的指令节点
     for (int i = 0; i < segment_ops->count; i++) {
         lir_op_t *op = segment_ops->take[i];
-        schedule_node_t *node = schedule_node_new(op, NULL, i);
-        slice_push(ctx.nodes, node);
+        schedule_node_t *node = schedule_node_new(op, NULL, ctx->segment, i);
+        slice_push(ctx->nodes, node);
     }
 
     // 构建依赖图
-    schedule_build_deps(c, &ctx);
+    schedule_build_deps(c, ctx);
 
     // 计算关键路径优先级
-    schedule_compute_priorities(&ctx);
+    schedule_compute_priorities(ctx);
 
     // 执行调度
-    schedule_execute(&ctx);
+    schedule_execute(ctx);
 
     // 将调度结果添加到总结果
-    for (int i = 0; i < ctx.result->count; i++) {
-        schedule_node_t *node = ctx.result->take[i];
+    for (int i = 0; i < ctx->result->count; i++) {
+        schedule_node_t *node = ctx->result->take[i];
         slice_push(result, node->op);
     }
 }
@@ -593,8 +590,8 @@ static void schedule_segment(closure_t *c, basic_block_t *block, slice_t *segmen
  * 1. 首先在整个 block 级别进行 MOV 消除（基于完整 DAG，检查 live_out）
  * 2. 然后采用分段调度策略：固定指令作为屏障，只在屏障之间的 segment 内进行调度
  */
-static void schedule_block(closure_t *c, basic_block_t *block) {
-    if (linked_count(block->operations) <= 1) {
+static void schedule_block(closure_t *c, schedule_ctx_t *ctx, basic_block_t *block) {
+    if (block->operations->count <= 1) {
         return;
     }
 
@@ -620,7 +617,7 @@ static void schedule_block(closure_t *c, basic_block_t *block) {
                         segment->count--;
                     }
                 }
-                schedule_segment(c, block, segment, result);
+                schedule_segment(c, ctx, segment, result);
                 for (int i = segment->count; i < end; ++i) slice_push(result, segment->take[i]);
                 segment->count = 0; // 清空 segment
             }
@@ -634,7 +631,7 @@ static void schedule_block(closure_t *c, basic_block_t *block) {
 
     // 处理最后一个 segment
     if (segment->count > 0) {
-        schedule_segment(c, block, segment, result);
+        schedule_segment(c, ctx, segment, result);
     }
 
     // 应用调度结果
@@ -649,9 +646,14 @@ static void schedule_block(closure_t *c, basic_block_t *block) {
  * 对闭包中的所有基本块进行指令调度
  */
 void schedule(closure_t *c) {
+    schedule_ctx_t *ctx = NEW(schedule_ctx_t);
+    ctx->nodes = slice_new();
+    ctx->ready = slice_new();
+    ctx->result = slice_new();
+    ctx->var_defs = var_map_new(c);
     for (int i = 0; i < c->blocks->count; i++) {
         basic_block_t *block = c->blocks->take[i];
-        schedule_block(c, block);
+        schedule_block(c, ctx, block);
         lir_set_quick_op(block);
     }
 }

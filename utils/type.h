@@ -5,6 +5,8 @@
 #include <float.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -351,6 +353,8 @@ typedef struct type_enum_t type_enum_t;
 
 typedef struct type_fn_t type_fn_t;
 
+typedef struct type_laid_out_t type_laid_out_t;
+
 // 类型的描述信息，无论是否还原，类型都会在这里呈现
 typedef struct type_t {
     char *import_as; // 可能为 null, foo.car 时， foo 就是 module_ident
@@ -393,7 +397,22 @@ typedef struct type_t {
     int64_t storage_size;
     int64_t align;
     list_t *abi_struct; // element is type_t
+    struct type_laid_out_t *laid_out; // the storage fields above are set and the rtype is registered, for this very type
 } type_t;
+
+/**
+ * What a type was when reduction_type laid it out. A copy that has got another name or other contents since differs from
+ * it and is laid out again.
+ */
+struct type_laid_out_t {
+    char *ident;
+    list_t *args;
+    void *value;
+    type_struct_t *env; // of a fn
+    type_ident_kind ident_kind;
+    type_kind kind;
+    bool in_heap;
+};
 
 /**
  * [int]
@@ -571,7 +590,9 @@ typedef struct {
     int64_t capacity; // 预先申请的容量大小
     int64_t element_size;
     int64_t hash;
+    // the allocatable of a .x vec or string, an interface value in two words; 0 for one the gc owns
     void *allocator;
+    void *allocator_vtable;
 } n_vec_t, n_string_t;
 
 // 通过 gc malloc 申请
@@ -735,6 +756,10 @@ int64_t type_alignof(type_t t);
  */
 bool type_is_pointer_heap(type_t t);
 
+// the type of a value inside of another one or behind a pointer. A captured variable is in the heap, not its type: the
+// mark stays with the variable
+type_t type_stored(type_t t);
+
 type_t type_refof(type_t t);
 
 type_t type_ptrof(type_t t);
@@ -766,6 +791,18 @@ uint64_t type_struct_offset(type_struct_t *s, char *key);
 struct_property_t *type_struct_property(type_struct_t *s, char *key);
 
 int64_t type_tuple_offset(type_tuple_t *t, uint64_t index);
+
+// a field type_each_field visits, at its offset: false stops the walk
+typedef bool (*type_field_fn)(type_t t, int64_t offset, void *ctx);
+
+/**
+ * Visits the fields of t laid at base in order, going into structs, tuples and arrays: fn sees each field of another
+ * kind (a scalar, a pointer, a string or vec header ...). False when fn returns false for one.
+ */
+bool type_each_field(type_t t, int64_t base, type_field_fn fn, void *ctx);
+
+// a larger array is in the heap
+#define TYPE_ARR_STACK_MAX (64 * 1024)
 
 /**
  * 一般标量类型其值默认会存储在 stack 中
@@ -872,6 +909,11 @@ static inline bool is_vector(type_kind kind) {
     return kind >= TYPE_I8X16 && kind <= TYPE_V512;
 }
 
+// the unsigned integer of 1, 2, 4 or 8 bytes
+static inline type_kind uint_kind_of(int64_t size) {
+    return size == 8 ? TYPE_UINT64 : size == 4 ? TYPE_UINT32 : size == 2 ? TYPE_UINT16 : TYPE_UINT8;
+}
+
 // the type of one lane of a vector, 0 for v128, v256 and v512
 static inline type_kind vector_lane_kind(type_kind kind) {
     static type_kind lanes[] = {
@@ -961,31 +1003,18 @@ static inline int64_t type_storage_size(type_t t) {
     return POINTER_SIZE;
 }
 
-static inline list_t *type_abi_struct(type_t t) {
-    if (t.kind == TYPE_FN && t.fn->env) {
-        t = (type_t) {.kind = TYPE_STRUCT, .struct_ = t.fn->env};
+// the types at offset in the elements of from
+static inline list_t *type_abi_elements(list_t *from, uint64_t offset) {
+    list_t *result = ct_list_new_cap(sizeof(type_t), from->length);
+    for (int i = 0; i < from->length; ++i) {
+        ct_list_push(result, (uint8_t *) ct_list_value(from, i) + offset);
     }
-    list_t *result = ct_list_new(sizeof(type_t));
+    return result;
+}
 
-    if (t.kind == TYPE_STRUCT) {
-        assert(t.struct_ != NULL);
-        assert(t.struct_->properties != NULL);
-        for (int i = 0; i < t.struct_->properties->length; ++i) {
-            struct_property_t *p = (struct_property_t *) ct_list_value(t.struct_->properties, i);
-            ct_list_push(result, &p->type);
-        }
-        return result;
-    }
-
-    if (t.kind == TYPE_TUPLE) {
-        assert(t.tuple != NULL);
-        assert(t.tuple->elements != NULL);
-        for (int i = 0; i < t.tuple->elements->length; ++i) {
-            type_t *elem = (type_t *) ct_list_value(t.tuple->elements, i);
-            ct_list_push(result, elem);
-        }
-        return result;
-    }
+// the runtime struct a value of these kinds is
+static inline list_t *type_abi_runtime_struct(type_t t) {
+    list_t *result = ct_list_new_cap(sizeof(type_t), 7);
 
     if (t.kind == TYPE_FN) {
         type_t word = type_kind_new(TYPE_UINT64);
@@ -1055,7 +1084,8 @@ static inline list_t *type_abi_struct(type_t t) {
         return result;
     }
 
-    // n_string_t / n_vec_t: { uint8_t* data; int64_t length; int64_t capacity; int64_t element_size; int64_t hash; }
+    // n_string_t / n_vec_t: { uint8_t* data; int64_t length; int64_t capacity; int64_t element_size; int64_t hash;
+    // void *allocator; void *allocator_vtable; }
     if (t.kind == TYPE_STRING || t.kind == TYPE_VEC) {
         type_t data_ptr = type_kind_new(TYPE_ANYPTR);
         type_t len_type = type_kind_new(TYPE_INT64);
@@ -1063,12 +1093,14 @@ static inline list_t *type_abi_struct(type_t t) {
         type_t elem_size_type = type_kind_new(TYPE_INT64);
         type_t hash_type = type_kind_new(TYPE_INT64);
         type_t allocator = type_kind_new(TYPE_ANYPTR);
+        type_t allocator_vtable = type_kind_new(TYPE_ANYPTR);
         ct_list_push(result, &data_ptr);
         ct_list_push(result, &len_type);
         ct_list_push(result, &cap_type);
         ct_list_push(result, &elem_size_type);
         ct_list_push(result, &hash_type);
         ct_list_push(result, &allocator);
+        ct_list_push(result, &allocator_vtable);
         return result;
     }
 
@@ -1107,6 +1139,35 @@ static inline list_t *type_abi_struct(type_t t) {
     }
 
     return NULL;
+}
+
+static inline list_t *type_abi_struct(type_t t) {
+    if (t.kind == TYPE_FN && t.fn->env) {
+        t = (type_t) {.kind = TYPE_STRUCT, .struct_ = t.fn->env};
+    }
+
+    if (t.kind == TYPE_STRUCT) {
+        assert(t.struct_ != NULL);
+        assert(t.struct_->properties != NULL);
+        return type_abi_elements(t.struct_->properties, offsetof(struct_property_t, type));
+    }
+
+    if (t.kind == TYPE_TUPLE) {
+        assert(t.tuple != NULL);
+        assert(t.tuple->elements != NULL);
+        return type_abi_elements(t.tuple->elements, 0);
+    }
+
+    if (t.kind == TYPE_UNION || t.kind == TYPE_TAGGED_UNION) {
+        return type_abi_runtime_struct(t);
+    }
+
+    if (t.kind != TYPE_FN && t.kind != TYPE_ANY && t.kind != TYPE_INTERFACE && t.kind != TYPE_STRING &&
+        t.kind != TYPE_VEC && t.kind != TYPE_MAP && t.kind != TYPE_SET) {
+        return NULL;
+    }
+
+    return type_abi_runtime_struct(t);
 }
 
 static inline type_kind type_map_imm_kind(type_t t) {

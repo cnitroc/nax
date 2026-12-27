@@ -45,7 +45,6 @@ static linked_t *riscv64_lower_imm(closure_t *c, lir_op_t *op, linked_t *symbol_
 
     slice_t *imm_operands = extract_op_operands(op, FLAG(LIR_OPERAND_IMM), 0, false);
     assert(imm_operands);
-    assert(imm_operands->take);
 
     for (int i = 0; i < imm_operands->count; ++i) {
         lir_operand_t *imm_operand = imm_operands->take[i];
@@ -112,33 +111,6 @@ static linked_t *riscv64_lower_symbol_var(closure_t *c, lir_op_t *op) {
  * 根据RISC-V规范处理比较指令
  * RISC-V中的比较通常通过分支指令或者set指令实现
  */
-// the set a float compare branch takes its condition from
-static lir_opcode_t riscv64_branch_scc(lir_opcode_t code) {
-    switch (code) {
-        case LIR_OPCODE_BEE:
-            return LIR_OPCODE_SEE;
-        case LIR_OPCODE_BNE:
-            return LIR_OPCODE_SNE;
-        case LIR_OPCODE_BLT:
-            return LIR_OPCODE_SLT;
-        case LIR_OPCODE_BGE:
-            return LIR_OPCODE_SGE;
-        case LIR_OPCODE_BGT:
-            return LIR_OPCODE_SGT;
-        case LIR_OPCODE_BLE:
-            return LIR_OPCODE_SLE;
-        case LIR_OPCODE_BULT:
-            return LIR_OPCODE_USLT;
-        case LIR_OPCODE_BUGE:
-            return LIR_OPCODE_USGE;
-        case LIR_OPCODE_BUGT:
-            return LIR_OPCODE_USGT;
-        default:
-            assert(code == LIR_OPCODE_BULE);
-            return LIR_OPCODE_USLE;
-    }
-}
-
 static linked_t *riscv64_lower_cmp(closure_t *c, lir_op_t *op) {
     linked_t *list = linked_new();
 
@@ -165,7 +137,7 @@ static linked_t *riscv64_lower_cmp(closure_t *c, lir_op_t *op) {
             linked_push(list, lir_op_new(LIR_OPCODE_BEE, flag, int_operand(0), op->output));
             return list;
         }
-        linked_push(list, lir_op_new(riscv64_branch_scc(op->code), op->first, op->second, flag));
+        linked_push(list, lir_op_new(lir_branch_scc(op->code), op->first, op->second, flag));
         linked_push(list, lir_op_new(LIR_OPCODE_BNE, flag, int_operand(0), op->output));
         return list;
     }

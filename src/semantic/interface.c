@@ -441,11 +441,6 @@ static void interface_check_typedef_impl(module_t *m, ast_typedef_stmt_t *typede
 }
 
 void interface(module_t *m) {
-    // reduction 过程中可能触发 impl check（内部会写入 temp_worklist）
-    if (m->temp_worklist == NULL) {
-        m->temp_worklist = linked_new();
-    }
-
     interface_generate_receiver_wrappers(m);
 
     for (int i = 0; i < m->ast_typedefs->count; ++i) {

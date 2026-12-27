@@ -357,22 +357,204 @@ static inline lir_operand_t *operand_new(lir_operand_type_t type, void *value) {
     return operand;
 }
 
-static inline lir_var_t *lir_var_new(module_t *m, char *ident) {
+// A var the compiler makes, its type comes with it: the symbol table holds the vars of the program only.
+static inline lir_var_t *lir_var_typed(char *ident, type_t type) {
     lir_var_t *var = NEW(lir_var_t);
     var->ident = ident;
     var->old = ident;
-    var->flag = 0;
-    var->must_hint = NULL;
-
-    symbol_t *s = symbol_table_get(ident);
-    assertf(s, "notfound symbol=%s", ident);
-    assertf(s->type == SYMBOL_VAR, "symbol=%s type not var", ident);
-
-    ast_var_decl_t *global_var = s->ast_value;
-    var->type = global_var->type;
-    var->flag |= type_kind_trans_alloc(global_var->type.map_imm_kind);
-
+    var->type = type;
+    var->flag = type_kind_trans_alloc(type.map_imm_kind);
     return var;
+}
+
+/**
+ * A constant or a vtable, which a module has once for each content: key names the content. The closure has one for each
+ * key, it gets its name when the closures are merged, all that refer to it share the string.
+ */
+asm_global_symbol_t *closure_symbol_new(closure_t *c, char *key, bool is_vtable);
+
+/**
+ * After a pass that ran on all closures at the same time, in the order of the closures: what c made with
+ * closure_symbol_new becomes symbols of the module m. One the module has from an earlier closure gives its name to the
+ * ops of c, a new one gets a name of the module. first and last are the names of m when the pass started c and when it
+ * was done, m->var_unique_count goes on as if the closures had been compiled one after the other.
+ */
+void closure_symbols_merge(module_t *m, closure_t *c, int first, int last);
+
+uint32_t lir_var_number(closure_t *c, lir_var_t *var);
+
+// the number of var in c, every operand of the closure that names the same ident has the same
+static inline uint32_t lir_var_id(closure_t *c, lir_var_t *var) {
+    return var->id ? var->id : lir_var_number(c, var);
+}
+
+// a walk over the blocks of c that comes to each block once, one at a time
+static inline uint32_t lir_walk_new(closure_t *c) {
+    return ++c->walk_count;
+}
+
+// whether the walk comes to b for the first time
+static inline bool lir_walk_enter(basic_block_t *b, uint32_t walk) {
+    if (b->walk == walk) {
+        return false;
+    }
+    b->walk = walk;
+    return true;
+}
+
+// a pointer a pass keeps for each var of a closure, NULL until it is set
+typedef struct {
+    closure_t *c;
+    void **at; // by lir_var_id
+    uint32_t cap;
+} var_map_t;
+
+static inline var_map_t *var_map_new(closure_t *c) {
+    var_map_t *map = NEW(var_map_t);
+    map->c = c;
+    map->cap = c->var_count + 1;
+    map->at = calloc(map->cap, sizeof(void *));
+    return map;
+}
+
+// where the pointer of var is, a pass may name a var it made after var_map_new
+static inline void **var_map_at(var_map_t *map, lir_var_t *var) {
+    uint32_t id = lir_var_id(map->c, var);
+    if (id >= map->cap) {
+        uint32_t cap = map->cap * 2 > id ? map->cap * 2 : id + 1;
+        map->at = realloc(map->at, cap * sizeof(void *));
+        memset(map->at + map->cap, 0, (cap - map->cap) * sizeof(void *));
+        map->cap = cap;
+    }
+    return &map->at[id];
+}
+
+static inline void *var_map_get(var_map_t *map, lir_var_t *var) {
+    return *var_map_at(map, var);
+}
+
+static inline void var_map_set(var_map_t *map, lir_var_t *var, void *value) {
+    *var_map_at(map, var) = value;
+}
+
+static inline intptr_t var_map_count(var_map_t *map, lir_var_t *var) {
+    return (intptr_t) var_map_get(map, var);
+}
+
+// add delta to the count of var: its count now
+static inline intptr_t var_map_add(var_map_t *map, lir_var_t *var, intptr_t delta) {
+    void **at = var_map_at(map, var);
+    *at = (void *) ((intptr_t) *at + delta);
+    return (intptr_t) *at;
+}
+
+// a count for each var of a closure, a new round starts them all at 0
+typedef struct var_counts {
+    closure_t *c;
+    uint64_t *at; // by lir_var_id: the round of the count in the upper half, the count in the lower one
+    uint32_t cap;
+    uint32_t round;
+} var_counts_t;
+
+static inline var_counts_t *var_counts_new(closure_t *c) {
+    var_counts_t *counts = NEW(var_counts_t);
+    counts->c = c;
+    counts->cap = c->var_count + 1;
+    counts->at = calloc(counts->cap, sizeof(uint64_t));
+    counts->round = 1;
+    return counts;
+}
+
+static inline uint32_t var_counts_get(var_counts_t *counts, lir_var_t *var) {
+    uint32_t id = lir_var_id(counts->c, var);
+    return id < counts->cap && counts->at[id] >> 32 == counts->round ? (uint32_t) counts->at[id] : 0;
+}
+
+// add delta to the count of var, which never goes below 0
+static inline void var_counts_add(var_counts_t *counts, lir_var_t *var, int delta) {
+    uint32_t id = lir_var_id(counts->c, var);
+    if (id >= counts->cap) {
+        uint32_t cap = counts->cap * 2 > id ? counts->cap * 2 : id + 1;
+        counts->at = realloc(counts->at, cap * sizeof(uint64_t));
+        memset(counts->at + counts->cap, 0, (cap - counts->cap) * sizeof(uint64_t));
+        counts->cap = cap;
+    }
+    counts->at[id] = (uint64_t) counts->round << 32 | (var_counts_get(counts, var) + (uint32_t) delta);
+}
+
+// which ops of a closure name a var
+typedef struct {
+    uint32_t defs; // how many ops make it
+    uint32_t def; // the last op that does, its place + 1, 0 for none
+    uint32_t params; // how many params of the closure it is, 1 or 0
+    uint32_t names; // how many operands name it, FN_BEGIN aside
+    uint32_t uses; // the ops that name it, each once: op_index_t.places[uses, uses_end), rising
+    uint32_t uses_end;
+} var_ops_t;
+
+/**
+ * Where the vars of a closure are named, over an array of its ops: gathered in one pass, so that a question about one
+ * var looks at the ops that name it and not at the whole closure. It holds until an op changes.
+ */
+typedef struct {
+    closure_t *c;
+    lir_op_t **ops;
+    var_ops_t *vars; // by lir_var_id
+    uint32_t vars_cap;
+    uint32_t vars_count;
+    uint32_t *places;
+    uint32_t places_cap;
+} op_index_t;
+
+op_index_t *op_index_new(closure_t *c);
+
+// over the n ops, those in dead left out. nops: a NOP that has an output makes that var
+void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool nops);
+
+// the ops that name var, one that no op named when the index was built has none
+static inline var_ops_t op_index_get(op_index_t *x, uint32_t id) {
+    return id < x->vars_count ? x->vars[id] : (var_ops_t) {0};
+}
+
+/**
+ * The vars that point into one aggregate: root itself at 0, and those a MOVE d or a LEA [d + k] makes from one of
+ * them, at their offset in it.
+ */
+typedef struct {
+    var_map_t *at; // offset << 1 | 1
+    uint32_t *ids; // the vars in it, in the order they were added
+    int count;
+    int cap;
+} derived_t;
+
+derived_t *derived_new(closure_t *c);
+
+// empty but for root at 0
+void derived_start(derived_t *d, lir_var_t *root);
+
+void derived_add(derived_t *d, lir_var_t *var, int64_t offset);
+
+static inline bool derived_has(derived_t *d, lir_var_t *var) {
+    return var_map_get(d->at, var) != NULL;
+}
+
+// when o is a var of d: true, and where it points in *offset
+static inline bool derived_offset(derived_t *d, lir_operand_t *o, int64_t *offset) {
+    if (!o || o->assert_type != LIR_OPERAND_VAR) {
+        return false;
+    }
+    intptr_t value = var_map_count(d->at, o->value);
+    if (!value) {
+        return false;
+    }
+    *offset = (int64_t) value >> 1;
+    return true;
+}
+
+// the interval of var, NULL when interval_build made none
+static inline interval_t *interval_of(closure_t *c, lir_var_t *var) {
+    uint32_t id = lir_var_id(c, var);
+    return id < c->intervals_cap ? c->intervals[id] : NULL;
 }
 
 lir_operand_t *lir_reg_operand(uint8_t index, type_t t);
@@ -406,11 +588,6 @@ static inline lir_operand_t *lir_stack_operand(module_t *m, int64_t slot, uint64
     return operand_new(LIR_OPERAND_STACK, stack);
 }
 
-static inline lir_operand_t *lir_var_operand(module_t *m, char *ident) {
-    lir_var_t *var = lir_var_new(m, ident);
-    return operand_new(LIR_OPERAND_VAR, var);
-}
-
 static inline lir_operand_t *lir_label_operand(char *ident, bool is_local) {
     lir_symbol_label_t *label = NEW(lir_symbol_label_t);
     label->ident = ident;
@@ -438,15 +615,14 @@ static inline lir_operand_t *lir_copy_label_operand(lir_operand_t *l) {
     return lir_label_operand(label->ident, label->is_local);
 }
 
-static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64_t flag) {
-    slice_t *result = slice_new();
+static inline void extract_operands_into(lir_operand_t *operand, uint64_t flag, slice_t *result) {
     if (!operand) {
-        return result;
+        return;
     }
 
     if (flag & FLAG(operand->assert_type)) {
         slice_push(result, operand);
-        return result;
+        return;
     }
 
     if (operand->assert_type == LIR_OPERAND_INDIRECT_ADDR) {
@@ -458,7 +634,7 @@ static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64
         if (addr->index && FLAG(addr->index->assert_type) & flag) {
             slice_push(result, addr->index);
         }
-        return result;
+        return;
     }
 
     if (operand->assert_type == LIR_OPERAND_ARGS) {
@@ -470,9 +646,9 @@ static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64
                    o->assert_type == LIR_OPERAND_IMM ||
                    o->assert_type == LIR_OPERAND_STACK || o->assert_type == LIR_OPERAND_REG ||
                    o->assert_type == LIR_OPERAND_INDIRECT_ADDR);
-            slice_concat_free(result, recursion_extract_operands(o, flag));
+            extract_operands_into(o, flag, result);
         }
-        return result;
+        return;
     }
 
     if (flag & FLAG(LIR_OPERAND_VAR) &&
@@ -492,12 +668,16 @@ static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64
             slice_push(result, operand_new(LIR_OPERAND_REG, reg));
         }
     }
+}
 
+static inline slice_t *recursion_extract_operands(lir_operand_t *operand, uint64_t flag) {
+    slice_t *result = slice_new();
+    extract_operands_into(operand, flag, result);
     return result;
 }
 
-// every var an operand of the linear lir names (lir_var_t*, no copies): the base and index of a memory operand and the
-// vars of an arg list included
+// every var an operand names (lir_var_t*, no copies): the base and index of a memory operand and the vars of a list
+// included
 static inline void lir_operand_vars(lir_operand_t *o, slice_t *out) {
     if (!o) {
         return;
@@ -523,17 +703,57 @@ static inline void lir_operand_vars(lir_operand_t *o, slice_t *out) {
             }
             return;
         }
+        case LIR_OPERAND_PHI_BODY:
+        case LIR_OPERAND_VARS:
+        case LIR_OPERAND_PARAMS: {
+            slice_t *vars = o->value;
+            for (int i = 0; i < vars->count; ++i) {
+                slice_push(out, vars->take[i]);
+            }
+            return;
+        }
         default:
             return;
     }
 }
 
-static inline slice_t *extract_all_operands(lir_op_t *op, uint64_t operand_flag) {
-    slice_t *result = recursion_extract_operands(op->output, operand_flag);
-    slice_concat_free(result, recursion_extract_operands(op->first, operand_flag));
-    slice_concat_free(result, recursion_extract_operands(op->second, operand_flag));
-    slice_concat_free(result, recursion_extract_operands(op->addend, operand_flag));
+#define LIR_VAR_ANY (~(flag_t) 0)
 
+/**
+ * The vars op names whose flag has a bit of vr_flag, every var with LIR_VAR_ANY, in the order output, first, second,
+ * addend: into vars, in place of what it holds, so that one slice serves a whole pass
+ */
+static inline void lir_op_vars(lir_op_t *op, flag_t vr_flag, slice_t *vars) {
+    vars->count = 0;
+    lir_operand_vars(op->output, vars);
+    lir_operand_vars(op->first, vars);
+    lir_operand_vars(op->second, vars);
+    lir_operand_vars(op->addend, vars);
+    if (vr_flag == LIR_VAR_ANY) {
+        return;
+    }
+    int count = 0;
+    for (int i = 0; i < vars->count; ++i) {
+        lir_var_t *var = vars->take[i];
+        if (var->flag & vr_flag) {
+            vars->take[count++] = var;
+        }
+    }
+    vars->count = count;
+}
+
+// the operands of op of the kinds in operand_flag, into out in place of what it holds
+static inline void lir_op_operands(lir_op_t *op, uint64_t operand_flag, slice_t *out) {
+    out->count = 0;
+    extract_operands_into(op->output, operand_flag, out);
+    extract_operands_into(op->first, operand_flag, out);
+    extract_operands_into(op->second, operand_flag, out);
+    extract_operands_into(op->addend, operand_flag, out);
+}
+
+static inline slice_t *extract_all_operands(lir_op_t *op, uint64_t operand_flag) {
+    slice_t *result = slice_new();
+    lir_op_operands(op, operand_flag, result);
     return result;
 }
 
@@ -573,6 +793,7 @@ static inline lir_operand_t *lir_operand_copy(lir_operand_t *operand) {
         lir_var_t *new_var = NEW(lir_var_t);
         new_var->ident = var->ident;
         new_var->old = var->old;
+        new_var->id = var->id;
         new_var->type = var->type;
         new_var->flag = 0; // 即使是同一个 var 在不同的位置承担的 flag 也是不同的
         if (var->flag & FLAG(LIR_FLAG_CONST)) {
@@ -588,7 +809,9 @@ static inline lir_operand_t *lir_operand_copy(lir_operand_t *operand) {
 
     if (new_operand->assert_type == LIR_OPERAND_REG) {
         reg_t *reg = new_operand->value;
+        arena_keep_begin(); // the ops of the assembler refer to it
         reg_t *new_reg = NEW(reg_t);
+        arena_keep_end();
         new_reg->name = reg->name;
         new_reg->index = reg->index;
         new_reg->size = reg->size;
@@ -788,9 +1011,19 @@ static inline lir_op_t *lir_op_label_with_prefix(module_t *m, char *ident) {
     return lir_op_label(unique_ident, true);
 }
 
-static inline lir_op_t *lir_op_local_label(module_t *m, char *ident) {
-    char *unique_ident = label_ident_with_unique(ident);
-    return lir_op_label(unique_ident, true);
+// a label linear makes: <ident>_<closure>_<n>, the closures of a module share its object file
+static inline char *lir_label_ident(closure_t *c, char *ident) {
+    return ident_with_count(NULL, ident_with_count(NULL, ident, c->id), c->label_count++);
+}
+
+// a label the backend makes: .L<closure>_<n>
+static inline lir_op_t *lir_op_local_label(closure_t *c) {
+    char ident[32];
+    snprintf(ident, sizeof(ident), TEMP_LABEL "%d", c->id);
+    arena_keep_begin(); // the assembler reads the names of labels
+    char *name = ident_with_count(NULL, ident, c->label_count++);
+    arena_keep_end();
+    return lir_op_label(name, true);
 }
 
 static inline lir_op_t *lir_op_bal(lir_operand_t *label) {
@@ -827,10 +1060,15 @@ static inline lir_op_t *lir_op_lea(lir_operand_t *dst, lir_operand_t *src) {
     return lir_op_new(LIR_OPCODE_LEA, src, NULL, dst);
 }
 
-// a MEMCPY up to this size is unrolled, a larger one is a loop that copies lir_memcpy_step() bytes a turn
+// a MEMCPY up to this size is unrolled, a larger one is a loop that copies lir_memcpy_step() bytes a turn, as Go
+// copies a value of a known size in a loop of its own (LoweredMove of arm64) and calls no memmove: the copy of a
+// struct argument to the stack is made while the argument registers are being set, which a call would take
 #define LIR_MEMCPY_UNROLL_MAX 256
 
 static inline int64_t lir_memcpy_step() {
+    if (BUILD_ARCH == ARCH_AMD64) {
+        return 64;
+    }
     return BUILD_ARCH == ARCH_RISCV64 ? 32 : 16;
 }
 
@@ -971,6 +1209,12 @@ static inline bool stack_gc_bits_mark(closure_t *c, type_t t, int64_t end) {
     return has_ptr;
 }
 
+// the words of agg, at its place in the frame, that hold a pointer
+static inline void stack_agg_mark(closure_t *c, stack_agg_t *agg) {
+    ct_register_rtype(agg->type); // 不能直接 reflect_type，它每次都会往 ct_data 追加一份 gc bits 和字段表
+    agg->has_ptr = stack_gc_bits_mark(c, agg->type, -((lir_stack_t *) agg->operand->value)->slot);
+}
+
 /**
  * 返回 stack, 可以用来直接 push 值进去
  * @param c
@@ -993,15 +1237,9 @@ static inline lir_op_t *lir_stack_alloc(closure_t *c, type_t t, lir_operand_t *d
     c->stack_offset += size;
     c->stack_offset = align_up(c->stack_offset, POINTER_SIZE); // 按照 8byte 对齐
 
-    ct_register_rtype(t); // 通常 infer 已注册过。不能直接 reflect_type，它每次都会往 ct_data 追加一份 gc bits 和字段表
-    rtype_t rtype = *(rtype_t *) ct_list_value(ct_rtype_list, ct_rtype_index(type_hash(t)));
-    assert(rtype.gc_heap_size == size);
-
-    stack_agg_t *agg = NEW(stack_agg_t);
-    agg->has_ptr = stack_gc_bits_mark(c, t, c->stack_offset);
-
     lir_operand_t *src_operand = lir_stack_operand(m, -c->stack_offset, size, t.map_imm_kind);
 
+    stack_agg_t *agg = NEW(stack_agg_t);
     agg->size = align_up(size, POINTER_SIZE);
     agg->type = t;
     agg->id = c->stack_aggs->count;
@@ -1009,38 +1247,20 @@ static inline lir_op_t *lir_stack_alloc(closure_t *c, type_t t, lir_operand_t *d
     slice_push(c->stack_aggs, agg);
     ((lir_stack_t *) src_operand->value)->agg = agg;
 
+    // 通常 infer 已注册过
+    if (c->new_rtype_aggs && ct_rtype_find(type_hash(t)) < 0) {
+        slice_push(c->new_rtype_aggs, agg);
+    } else {
+        stack_agg_mark(c, agg);
+    }
+
     return lir_op_lea(dst_operand, src_operand);
-}
-
-static inline lir_operand_t *global_var_operand(module_t *m, type_t type) {
-    assert(type.kind > 0);
-
-    string unique_ident = var_unique_ident(m, TEMP_IDENT);
-
-    // 注册到符号表
-    ast_var_decl_t *var_decl = NEW(ast_var_decl_t);
-    var_decl->type = type_copy(m, type);
-    var_decl->ident = unique_ident;
-
-    // 添加到符号表中
-    symbol_table_set(unique_ident, SYMBOL_VAR, var_decl, false);
-
-    lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var_new(m, unique_ident));
-
-    return target;
 }
 
 static inline lir_operand_t *temp_var_operand(module_t *m, type_t type) {
     assert(type.kind > 0);
 
-    string result = var_unique_ident(m, TEMP_IDENT);
-
-    // 注册到符号表
-    symbol_table_set_var(result, type, m);
-
-    lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var_new(m, result));
-
-    return target;
+    return operand_new(LIR_OPERAND_VAR, lir_var_typed(var_unique_ident(m, TEMP_IDENT), type));
 }
 
 /**
@@ -1050,10 +1270,7 @@ static inline lir_operand_t *temp_var_operand(module_t *m, type_t type) {
 static inline lir_operand_t *temp_var_operand_with_alloc(module_t *m, type_t type) {
     assert(type.kind > 0);
 
-    string unique_ident = var_unique_ident(m, TEMP_IDENT);
-    symbol_table_set_var(unique_ident, type, m);
-
-    lir_var_t *lir_var = lir_var_new(m, unique_ident);
+    lir_var_t *lir_var = lir_var_typed(var_unique_ident(m, TEMP_IDENT), type);
     lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var);
 
     // 如果 type 是一个 struct, 则为 struct 申请足够的空间
@@ -1073,10 +1290,7 @@ static inline lir_operand_t *temp_var_operand_with_alloc(module_t *m, type_t typ
 static inline lir_operand_t *lower_temp_var_operand(closure_t *c, linked_t *list, type_t type) {
     assert(type.kind > 0);
 
-    string unique_ident = var_unique_ident(c->module, TEMP_IDENT);
-    symbol_table_set_var(unique_ident, type, c->module);
-
-    lir_var_t *lir_var = lir_var_new(c->module, unique_ident);
+    lir_var_t *lir_var = lir_var_typed(var_unique_ident(c->module, TEMP_IDENT), type);
     lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var);
 
     // 如果 type 是一个 struct, 则为 struct 申请足够的空间
@@ -1099,14 +1313,12 @@ static inline lir_operand_t *lower_temp_var_with_hint(closure_t *c, linked_t *li
     assert(type.kind > 0);
     assert(type.storage_kind > 0);
     assert(hint_reg != NULL);
-    string unique_ident = var_unique_ident(c->module, TEMP_IDENT);
 
     if (type.storage_kind != STORAGE_KIND_DIR) {
         type = type_kind_new(TYPE_ANYPTR);
     }
-    symbol_table_set_var(unique_ident, type, c->module);
 
-    lir_var_t *lir_var = lir_var_new(c->module, unique_ident);
+    lir_var_t *lir_var = lir_var_typed(var_unique_ident(c->module, TEMP_IDENT), type);
     lir_var->must_hint = hint_reg; // Set the register hint
     lir_operand_t *target = operand_new(LIR_OPERAND_VAR, lir_var);
 
@@ -1158,25 +1370,13 @@ static inline lir_operand_t *indirect_addr_operand(module_t *m, type_t type, lir
     return operand_new(LIR_OPERAND_INDIRECT_ADDR, addr);
 }
 
-static inline lir_operand_t *unique_var_operand_no_module(module_t *m, type_t type, char *ident) {
-    string result = var_ident_with_index(m, ident);
-
-    symbol_table_set_var(result, type, m);
-
-    return operand_new(LIR_OPERAND_VAR, lir_var_new(m, result));
-}
-
 /**
  * 临时变量是否影响变量入栈？
  * @param type
  * @return
  */
 static inline lir_operand_t *unique_var_operand(module_t *m, type_t type, char *ident) {
-    string result = var_unique_ident(m, ident);
-
-    symbol_table_set_var(result, type, m);
-
-    return operand_new(LIR_OPERAND_VAR, lir_var_new(m, result));
+    return operand_new(LIR_OPERAND_VAR, lir_var_typed(var_unique_ident(m, ident), type));
 }
 
 /**
@@ -1227,13 +1427,10 @@ static inline basic_block_t *lir_new_block(char *name, uint64_t label_index) {
 
     basic_block->forward_succs = slice_new();
     basic_block->incoming_forward_count = 0;
-    basic_block->use = slice_new();
-    basic_block->def = slice_new();
     basic_block->loop_ends = slice_new();
     basic_block->alloc_live_in = slice_new();
     basic_block->ssa_live_in = slice_new();
     basic_block->live_out = slice_new();
-    basic_block->domers = slice_new();
     basic_block->df = slice_new();
     basic_block->imm_domees = slice_new();
     basic_block->loop.index = -1;
@@ -1248,27 +1445,23 @@ static inline basic_block_t *lir_new_block(char *name, uint64_t label_index) {
     return basic_block;
 }
 
-static inline bool lir_blocks_contains(slice_t *blocks, uint64_t id) {
-    for (int i = 0; i < blocks->count; ++i) {
-        basic_block_t *block = blocks->take[i];
-        if (block->id == id) {
-            return true;
-        }
+// every path to block goes through domer, a block itself included. Every block dominates one that nothing reaches
+static inline bool lir_block_dominates(basic_block_t *domer, basic_block_t *block) {
+    if (!block->rpo) {
+        return true;
     }
-    return false;
+    return domer->rpo && domer->dom_in <= block->dom_in && block->dom_out <= domer->dom_out;
 }
 
-static inline lir_operand_t *lir_new_phi_body(module_t *m, lir_var_t *var, uint8_t count) {
-    lir_operand_t *operand = NEW(lir_operand_t);
-
-    slice_t *phi_body = slice_new();
+// a phi body that takes the var of named from each of count preds
+static inline lir_operand_t *lir_new_phi_body(lir_operand_t *named, int count) {
+    slice_t *phi_body = slice_capacity_new(count + 1);
     for (int i = 0; i < count; ++i) {
-        slice_push(phi_body, lir_var_new(m, var->ident));
+        lir_var_t *var = NEW(lir_var_t);
+        *var = *(lir_var_t *) named->value;
+        slice_push(phi_body, var);
     }
-
-    operand->assert_type = LIR_OPERAND_PHI_BODY;
-    operand->value = phi_body;
-    return operand;
+    return operand_new(LIR_OPERAND_PHI_BODY, phi_body);
 }
 
 static inline bool ast_op_is_cmp(ast_expr_op_t opcode) {
@@ -1380,6 +1573,186 @@ static inline bool lir_op_contain_cmp(lir_op_t *op) {
     return (lir_op_branch_cmp(op) || lir_op_scc(op));
 }
 
+/**
+ * The opcode that compares the operands in the other order: `a < b` is `b > a`. 0 when the opcode has none.
+ */
+static inline lir_opcode_t lir_cmp_mirror(lir_opcode_t code) {
+    switch (code) {
+        case LIR_OPCODE_BEE:
+        case LIR_OPCODE_BNE:
+        case LIR_OPCODE_SEE:
+        case LIR_OPCODE_SNE:
+            return code;
+        case LIR_OPCODE_BLT:
+            return LIR_OPCODE_BGT;
+        case LIR_OPCODE_BGT:
+            return LIR_OPCODE_BLT;
+        case LIR_OPCODE_BLE:
+            return LIR_OPCODE_BGE;
+        case LIR_OPCODE_BGE:
+            return LIR_OPCODE_BLE;
+        case LIR_OPCODE_BULT:
+            return LIR_OPCODE_BUGT;
+        case LIR_OPCODE_BUGT:
+            return LIR_OPCODE_BULT;
+        case LIR_OPCODE_BULE:
+            return LIR_OPCODE_BUGE;
+        case LIR_OPCODE_BUGE:
+            return LIR_OPCODE_BULE;
+        case LIR_OPCODE_SLT:
+            return LIR_OPCODE_SGT;
+        case LIR_OPCODE_SGT:
+            return LIR_OPCODE_SLT;
+        case LIR_OPCODE_SLE:
+            return LIR_OPCODE_SGE;
+        case LIR_OPCODE_SGE:
+            return LIR_OPCODE_SLE;
+        case LIR_OPCODE_USLT:
+            return LIR_OPCODE_USGT;
+        case LIR_OPCODE_USGT:
+            return LIR_OPCODE_USLT;
+        case LIR_OPCODE_USLE:
+            return LIR_OPCODE_USGE;
+        case LIR_OPCODE_USGE:
+            return LIR_OPCODE_USLE;
+        default:
+            return 0;
+    }
+}
+
+// the value an integer or bool of kind holds: cut to its size, then sign or zero extended
+static inline bool lir_fold_normalize(type_kind kind, int64_t v, int64_t *out) {
+    if (kind == TYPE_BOOL) {
+        *out = v != 0;
+        return true;
+    }
+    if (!is_integer(kind)) {
+        return false;
+    }
+    int64_t size = type_kind_sizeof(kind);
+    if (size < 8) {
+        int bits = (int) size * 8;
+        uint64_t mask = (1ULL << bits) - 1;
+        uint64_t u = (uint64_t) v & mask;
+        if (is_signed(kind) && (u >> (bits - 1))) {
+            u |= ~mask;
+        }
+        v = (int64_t) u;
+    }
+    *out = v;
+    return true;
+}
+
+// a and b as the compare code compares them; false when code is not a compare
+static inline bool lir_fold_compare(lir_opcode_t code, int64_t a, int64_t b, bool *out) {
+    uint64_t ua = (uint64_t) a, ub = (uint64_t) b;
+    switch (code) {
+        case LIR_OPCODE_SEE:
+        case LIR_OPCODE_BEE:
+            *out = a == b;
+            return true;
+        case LIR_OPCODE_SNE:
+        case LIR_OPCODE_BNE:
+            *out = a != b;
+            return true;
+        case LIR_OPCODE_SLT:
+        case LIR_OPCODE_BLT:
+            *out = a < b;
+            return true;
+        case LIR_OPCODE_SLE:
+        case LIR_OPCODE_BLE:
+            *out = a <= b;
+            return true;
+        case LIR_OPCODE_SGT:
+        case LIR_OPCODE_BGT:
+            *out = a > b;
+            return true;
+        case LIR_OPCODE_SGE:
+        case LIR_OPCODE_BGE:
+            *out = a >= b;
+            return true;
+        case LIR_OPCODE_USLT:
+        case LIR_OPCODE_BULT:
+            *out = ua < ub;
+            return true;
+        case LIR_OPCODE_USLE:
+        case LIR_OPCODE_BULE:
+            *out = ua <= ub;
+            return true;
+        case LIR_OPCODE_USGT:
+        case LIR_OPCODE_BUGT:
+            *out = ua > ub;
+            return true;
+        case LIR_OPCODE_USGE:
+        case LIR_OPCODE_BUGE:
+            *out = ua >= ub;
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * The branch that jumps on the other outcome of the same compare: a float BLE (jbe) jumps on a NaN, BGT (ja) does
+ * not. 0 for another opcode.
+ */
+static inline lir_opcode_t lir_branch_inverse(lir_opcode_t code) {
+    switch (code) {
+        case LIR_OPCODE_BEE:
+            return LIR_OPCODE_BNE;
+        case LIR_OPCODE_BNE:
+            return LIR_OPCODE_BEE;
+        case LIR_OPCODE_BLT:
+            return LIR_OPCODE_BGE;
+        case LIR_OPCODE_BGE:
+            return LIR_OPCODE_BLT;
+        case LIR_OPCODE_BLE:
+            return LIR_OPCODE_BGT;
+        case LIR_OPCODE_BGT:
+            return LIR_OPCODE_BLE;
+        case LIR_OPCODE_BULT:
+            return LIR_OPCODE_BUGE;
+        case LIR_OPCODE_BUGE:
+            return LIR_OPCODE_BULT;
+        case LIR_OPCODE_BULE:
+            return LIR_OPCODE_BUGT;
+        case LIR_OPCODE_BUGT:
+            return LIR_OPCODE_BULE;
+        default:
+            return 0;
+    }
+}
+
+/**
+ * The compare that is true where the branch jumps. 0 for another opcode.
+ */
+static inline lir_opcode_t lir_branch_scc(lir_opcode_t code) {
+    switch (code) {
+        case LIR_OPCODE_BEE:
+            return LIR_OPCODE_SEE;
+        case LIR_OPCODE_BNE:
+            return LIR_OPCODE_SNE;
+        case LIR_OPCODE_BLT:
+            return LIR_OPCODE_SLT;
+        case LIR_OPCODE_BGE:
+            return LIR_OPCODE_SGE;
+        case LIR_OPCODE_BLE:
+            return LIR_OPCODE_SLE;
+        case LIR_OPCODE_BGT:
+            return LIR_OPCODE_SGT;
+        case LIR_OPCODE_BULT:
+            return LIR_OPCODE_USLT;
+        case LIR_OPCODE_BUGE:
+            return LIR_OPCODE_USGE;
+        case LIR_OPCODE_BULE:
+            return LIR_OPCODE_USLE;
+        case LIR_OPCODE_BUGT:
+            return LIR_OPCODE_USGT;
+        default:
+            return 0;
+    }
+}
+
 // a 128 bit vector register, xmm or v seen as a whole
 static inline bool lir_operand_vector_reg(lir_operand_t *operand) {
     if (operand->assert_type != LIR_OPERAND_REG) {
@@ -1405,7 +1778,7 @@ static inline bool lir_op_fmath(lir_op_t *op) {
            op->code == ARM64_OPCODE_FRINTP ||
            op->code == ARM64_OPCODE_FRINTZ ||
            op->code == ARM64_OPCODE_FRINTA ||
-           op->code == ARM64_OPCODE_FSQRT;
+           op->code == LIR_OPCODE_FSQRT;
 }
 
 static inline bool lir_op_fma(lir_op_t *op) {
@@ -1514,13 +1887,20 @@ static inline bool lir_op_factor(lir_op_t *op) {
            op->code == LIR_OPCODE_SREM;
 }
 
-static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, flag_t vr_flag, bool extract_value) {
-    slice_t *temps = extract_all_operands(op, operand_flag);
+// the operand is a var or a register whose flag has a bit of vr_flag
+static inline bool lir_operand_flagged(lir_operand_t *operand, flag_t vr_flag) {
+    if (operand->assert_type == LIR_OPERAND_VAR) {
+        return ((lir_var_t *) operand->value)->flag & vr_flag;
+    }
+    return operand->assert_type == LIR_OPERAND_REG && ((reg_t *) operand->value)->flag & vr_flag;
+}
 
-    slice_t *results = slice_new();
-    for (int i = 0; i < temps->count; ++i) {
-        lir_operand_t *operand = temps->take[i];
-        assertf(FLAG(operand->assert_type) & operand_flag, "operand type is not and operand flag");
+static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, flag_t vr_flag, bool extract_value) {
+    slice_t *results = extract_all_operands(op, operand_flag);
+
+    int count = 0;
+    for (int i = 0; i < results->count; ++i) {
+        lir_operand_t *operand = results->take[i];
 
         // 只有 var 或者 reg 现需要进行 vr 校验
         if (operand->assert_type == LIR_OPERAND_VAR) {
@@ -1536,14 +1916,9 @@ static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, fl
             }
         }
 
-        if (extract_value) {
-            slice_push(results, operand->value);
-        } else {
-            slice_push(results, operand);
-        }
+        results->take[count++] = extract_value ? operand->value : operand;
     }
-
-    slice_free(temps); // 释放临时 slice
+    results->count = count;
     return results;
 }
 
@@ -1553,7 +1928,9 @@ static inline slice_t *extract_op_operands(lir_op_t *op, flag_t operand_flag, fl
  * @return lir_var_t
  */
 static inline slice_t *extract_var_operands(lir_op_t *op, flag_t vr_flag) {
-    return extract_op_operands(op, FLAG(LIR_OPERAND_VAR), vr_flag, true);
+    slice_t *vars = slice_new();
+    lir_op_vars(op, vr_flag, vars);
+    return vars;
 }
 
 static inline slice_t *extract_reg_operands(lir_op_t *op, flag_t vr_flag) {
@@ -1562,20 +1939,6 @@ static inline slice_t *extract_reg_operands(lir_op_t *op, flag_t vr_flag) {
 
 static inline bool lir_is_mem(lir_operand_t *operand) {
     return operand->assert_type == LIR_OPERAND_STACK || operand->assert_type == LIR_OPERAND_INDIRECT_ADDR;
-}
-
-/**
- * 该函数能够成立的依据是，即使同一个 var 在不同的生命周期下会有不同的 reg, 但是在所有生命周期下共享一个 stack_slot
- * 一旦溢出，则一定在该 stack 中
- * @param c
- * @return
- */
-static inline int64_t var_stack_slot(closure_t *c, lir_var_t *var) {
-    interval_t *i = table_get(c->interval_table, var->ident);
-    assert(i);
-    assert(i->stack_slot);
-    assert(*i->stack_slot != 0);
-    return *i->stack_slot;
 }
 
 static inline lir_operand_t *lir_stack_offset(module_t *m, lir_operand_t *operand, int64_t offset) {
@@ -1655,10 +2018,15 @@ static inline char *safepoint_sym_with_fn(closure_t *c, char *sym, int index) {
 
 linked_t *lir_memory_mov(module_t *m, uint64_t size, lir_operand_t *dst, lir_operand_t *src);
 
+linked_t *lir_memory_mov_type(module_t *m, type_t t, lir_operand_t *dst, lir_operand_t *src);
+
 // the ops of a list as an array of *n
 lir_op_t **lir_op_array(linked_t *operations, int *n);
 
-// the ops of each span from a label to a jump back to it, a loop: marks[i] for ops[i]
-bool *lir_loop_spans(lir_op_t **ops, int n);
+/**
+ * The ops of each span from a label to a jump back to it, a loop: marks[i] for ops[i], an op dead[i] says is gone
+ * (dead may be NULL) left out.
+ */
+bool *lir_loop_spans(lir_op_t **ops, bool *dead, int n);
 
 #endif // NAX_SRC_LIR_H_

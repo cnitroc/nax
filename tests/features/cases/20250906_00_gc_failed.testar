@@ -288,7 +288,7 @@ fn main():void! {
     // init_jwt("emoji-api.helloworld202509052341", 7200, "emoji")
     for int i = 0; i < 10; i += 1 {
         runtime.gc()
-        co.sleep(1000)
+        co.sleep(100)
 
         // Generate token
         {string:any} custom_data = {
@@ -336,7 +336,7 @@ fn init() {
 fn main():void! {
     for int i = 0; i < 10; i += 1 {
         runtime.gc()
-        co.sleep(1000)
+        co.sleep(100)
         println(hello.len(), global_arr[5].len(), jwt_config.issuer.len())
     }
 }

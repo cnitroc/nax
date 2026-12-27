@@ -3953,7 +3953,7 @@ static ast_stmt_t *parser_label(module_t *m) {
     }
 
     bool target_only = has_target && !declaration_label;
-    uint8_t effective_arch = target_arch ? target_arch : m->parser_file_target_arch;
+    uint8_t effective_arch = target_arch ? target_arch : m->current_source->target_arch;
 
     // a declaration for another target is parsed and dropped, together with the macro calls in it
     int call_count = m->macro_calls->count;
@@ -4279,7 +4279,7 @@ static ast_stmt_t *parser_global_stmt(module_t *m) {
     } else if (parser_is(m, TOKEN_ASM)) {
         ast_fndef_t *fndef = ast_fndef_new(m, parser_peek(m)->line, parser_peek(m)->column);
         fndef->is_pub = is_pub;
-        fndef->target_arch = m->parser_file_target_arch;
+        fndef->target_arch = m->current_source->target_arch;
         return parser_asm_fndef_stmt(m, fndef);
     } else if (!is_pub && parser_is(m, TOKEN_TEST)) {
         return parser_test_stmt(m);
@@ -4289,7 +4289,7 @@ static ast_stmt_t *parser_global_stmt(module_t *m) {
         return parser_typedef_stmt(m, is_pub);
     } else if (parser_is(m, TOKEN_MACRO) || parser_is(m, TOKEN_INST)) {
         ast_macrodef_t *def = parser_macro_def(m, is_pub);
-        def->target_arch = m->parser_file_target_arch;
+        def->target_arch = m->current_source->target_arch;
         parser_macro_register(m, def);
         return NULL;
     } else if (!is_pub && (parser_is(m, TOKEN_MACRO_IDENT) || (parser_is(m, TOKEN_IDENT) &&
@@ -4746,7 +4746,7 @@ static slice_t *async_args_copy(module_t *m, ast_expr_t expr) {
     for (int i = 0; i < call_expr->args->length; ++i) {
         ast_expr_t *arg_expr = ct_list_value(call_expr->args, i);
 
-        char *unique_name = var_ident_with_index(m, TEMP_VAR_IDENT);
+        char *unique_name = ident_with_count(NULL, TEMP_VAR_IDENT, m->current_source->temp_count++);
         ast_stmt_t *vardef_stmt = stmt_new(m);
         vardef_stmt->assert_type = AST_STMT_VARDEF;
         ast_vardef_stmt_t *vardef = NEW(ast_vardef_stmt_t);
@@ -5281,7 +5281,6 @@ static ast_expr_t parser_expr(module_t *m) {
 
 slice_t *parser(module_t *m, linked_t *token_list) {
     parser_cursor_init(m, token_list);
-    m->parser_file_target_arch = 0;
 
     slice_t *block_stmt = slice_new();
 
@@ -5295,7 +5294,7 @@ slice_t *parser(module_t *m, linked_t *token_list) {
 
         uint8_t file_arch = 0;
         file_keep = parser_target(m, &file_arch);
-        m->parser_file_target_arch = file_arch;
+        m->current_source->target_arch = file_arch;
         parser_must_stmt_end(m);
 
         if (parser_is(m, TOKEN_FILE_LABEL)) {

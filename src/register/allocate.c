@@ -2,43 +2,61 @@
 #include "src/error.h"
 #include <assert.h>
 
+// the order allocate_walk takes the intervals in: by where they start, of two at one place the one made later first
+static bool unhandled_before(interval_t *a, interval_t *b) {
+    return a->first_range->from < b->first_range->from ||
+           (a->first_range->from == b->first_range->from && a->index > b->index);
+}
+
+static int unhandled_compare(const void *a, const void *b) {
+    interval_t *x = *(interval_t **) a;
+    interval_t *y = *(interval_t **) b;
+    return x == y ? 0 : unhandled_before(x, y) ? -1
+                                               : 1;
+}
+
 /**
  * 根据 interval 列表 初始化 unhandled 列表
  * 采用链表结构是因为跟方便排序插入，有序遍历
  * @return
  */
 static linked_t *unhandled_new(closure_t *c) {
-    linked_t *unhandled = linked_new();
-    table_t *exists = table_new();
     // 遍历所有变量,根据 interval from 进行排序
+    interval_t **items = malloc(sizeof(interval_t *) * (c->var_defs->count + 1));
     for (int i = 0; i < c->var_defs->count; ++i) {
-        lir_var_t *var = c->var_defs->take[i];
-        if (table_exist(exists, var->ident)) {
-            assertf(false, "duplicate var %s register interval", var->ident);
-        }
-
-        interval_t *item = table_get(c->interval_table, var->ident);
-        assert(item);
-
-        table_set(exists, var->ident, var);
-
-        sort_to_unhandled(unhandled, item);
+        items[i] = interval_of(c, c->var_defs->take[i]);
+        assert(items[i]);
     }
+    qsort(items, c->var_defs->count, sizeof(interval_t *), unhandled_compare);
 
+    linked_t *unhandled = linked_new();
+    for (int i = 0; i < c->var_defs->count; ++i) {
+        linked_push(unhandled, items[i]);
+    }
+    free(items);
     return unhandled;
+}
+
+// i as it is now, next is looked for again at the next step
+static live_t live_of(interval_t *i) {
+    return (live_t) {.interval = i, .next = 0, .assigned = i->assigned, .alloc_type = i->alloc_type};
+}
+
+static void live_push(live_list_t *list, live_t item) {
+    if (list->count == list->cap) {
+        list->cap = list->cap ? list->cap * 2 : 64;
+        list->items = realloc(list->items, sizeof(live_t) * list->cap);
+    }
+    list->items[list->count++] = item;
 }
 
 /**
  * 所有的 fixed interval 在初始化时加入到 inactive 中,后续计算相交时都是使用 inactive 计算的
- * @return
  */
-static linked_t *inactive_new(closure_t *c) {
-    linked_t *inactive = linked_new();
-
+static void inactive_init(closure_t *c, live_list_t *inactive) {
     // 遍历所有固定寄存器生成 fixed_interval
     for (int i = 1; i < alloc_reg_count(); ++i) {
-        reg_t *reg = alloc_regs[i];
-        interval_t *interval = table_get(c->interval_table, reg->name);
+        interval_t *interval = c->reg_intervals[i];
         assert(interval && "physic reg interval not found");
 
         // 如果一个物理寄存器从未被使用过,就没有 ranges
@@ -48,10 +66,8 @@ static linked_t *inactive_new(closure_t *c) {
         }
 
         // free_pos = int_max
-        linked_push(inactive, interval);
+        live_push(inactive, live_of(interval));
     }
-
-    return inactive;
 }
 
 /**
@@ -332,53 +348,25 @@ static uint8_t find_block_reg(interval_t *current, int *use_pos, int *block_pos)
 }
 
 
-static void handle_active(allocate_t *a) {
-    // output position
-    int position = a->current->first_range->from;
-    linked_node *current = a->active->front;
-    while (current->value != NULL) {
-        interval_t *select = (interval_t *) current->value;
-        bool is_expired = interval_expired(select, position, false);
-        bool is_covers = interval_covered_walk(select, position);
-
-        if (!is_covers || is_expired) {
-            // TODO remove 了，current 就没有了，所以后面就不能再读取 succ
-            linked_remove(a->active, current);
-
-            if (is_expired) {
-                linked_push(a->handled, select);
-            } else {
-                linked_push(a->inactive, select);
+// the intervals of from that do not cover position go to `to`, or with covers the ones that do; the ones that ended
+// before position are gone
+static void live_step(live_list_t *from, live_list_t *to, int position, bool covers) {
+    int kept = 0;
+    for (int i = 0; i < from->count; ++i) {
+        live_t item = from->items[i];
+        if (position >= item.next) {
+            bool covered = interval_covered_walk(item.interval, position, &item.next);
+            if (item.next == 0) {
+                continue;
+            }
+            if (covered == covers) {
+                live_push(to, item);
+                continue;
             }
         }
-
-        current = current->succ;
+        from->items[kept++] = item;
     }
-}
-
-/**
- * 包含 fixed interval
- * @param a
- */
-static void handle_inactive(allocate_t *a) {
-    int position = a->current->first_range->from;
-    linked_node *current = a->inactive->front;
-    while (current->value != NULL) {
-        interval_t *select = (interval_t *) current->value;
-        bool is_expired = interval_expired(select, position, false);
-        bool is_covers = interval_covered_walk(select, position);
-
-        if (is_covers || is_expired) {
-            linked_remove(a->inactive, current);
-            if (is_expired) {
-                linked_push(a->handled, select);
-            } else {
-                linked_push(a->active, select);
-            }
-        }
-
-        current = current->succ;
-    }
+    from->count = kept;
 }
 
 static void set_pos(int *list, uint8_t index, int position) {
@@ -476,9 +464,9 @@ static bool allocate_whole_free_reg(closure_t *c, allocate_t *a);
 void allocate_walk(closure_t *c) {
     allocate_t *a = malloc(sizeof(allocate_t));
     a->unhandled = unhandled_new(c);
-    a->handled = linked_new();
-    a->active = linked_new();
-    a->inactive = inactive_new(c);
+    a->active = (live_list_t) {0};
+    a->inactive = (live_list_t) {0};
+    inactive_init(c, &a->inactive);
     a->call_ids = slice_new();
     if (interval_keep_callee_saved(c)) {
         // ids grow with the block order
@@ -497,14 +485,13 @@ void allocate_walk(closure_t *c) {
         a->current = (interval_t *) linked_pop(a->unhandled);
         //        assertf(a->current->assigned == 0, "interval must not assigned");
         if (a->current->assigned) {
-            linked_push(a->handled, a->current);
             continue;
         }
 
-        // handle active
-        handle_active(a);
-        // handle inactive
-        handle_inactive(a);
+        // the ones of active that are in a hole now, then the ones of inactive, fixed intervals too, that are not
+        int position = a->current->first_range->from;
+        live_step(&a->active, &a->inactive, position, false);
+        live_step(&a->inactive, &a->active, position, true);
 
         // a child that starts at a call, split there for the registers the call clobbers: it waits in its slot across
         // the call only and comes back right after it, so the paths that do not make the call keep it in a register
@@ -519,7 +506,6 @@ void allocate_walk(closure_t *c) {
             }
             sort_to_unhandled(a->unhandled, rest);
             spill_interval(c, a, a->current, 0);
-            linked_push(a->handled, a->current);
             continue;
         }
 
@@ -531,7 +517,6 @@ void allocate_walk(closure_t *c) {
         use_pos_t *first_use = first_use_pos(a->current, 0);
         if (!first_use || first_use->kind == ALLOC_KIND_STACK) {
             spill_interval(c, a, a->current, 0);
-            linked_push(a->handled, a->current);
             continue;
         }
         // interval 使用时间过短，无法分配寄存器
@@ -539,13 +524,11 @@ void allocate_walk(closure_t *c) {
         if (first_use->kind != ALLOC_KIND_MUST && first_not &&
             first_not->value - first_use->value < ALLOC_USE_MIN) {
             spill_interval(c, a, a->current, 0);
-            linked_push(a->handled, a->current);
             continue;
         }
 
         if (a->current->is_const_float) {
             spill_interval(c, a, a->current, 0);
-            linked_push(a->handled, a->current);
             continue;
         }
 
@@ -569,12 +552,9 @@ void allocate_walk(closure_t *c) {
         // 如果当前的 var 的使用时间长,则可以考虑从正在使用的寄存器中抢一个过来
         bool allocated = allocate_block_reg(c, a);
         if (allocated) {
-            linked_push(a->active, a->current);
-            continue;
+            live_push(&a->active, live_of(a->current));
         }
-
-        // 分不到寄存器，只能 spill 了， spill 的 interval 放到 handled 中，再也不会被 traverse 了
-        linked_push(a->handled, a->current);
+        // 分不到寄存器，只能 spill 了
     }
 }
 
@@ -592,10 +572,7 @@ void sort_to_unhandled(linked_t *unhandled, interval_t *to) {
 
     linked_node *current = linked_first(unhandled);
     while (current->value != NULL) {
-        interval_t *existing = current->value;
-        if (existing->first_range->from > to->first_range->from ||
-            (existing->first_range->from == to->first_range->from &&
-             existing->index < to->index)) {
+        if (unhandled_before(to, current->value)) {
             break;
         }
         current = current->succ;
@@ -615,9 +592,19 @@ static uint8_t max_pos_index(const int list[UINT8_MAX]) {
     return max_index;
 }
 
+// how far the register of select, which is in a hole where current starts, is free for current
+static int inactive_free_until(closure_t *c, interval_t *current, live_t *select) {
+    // the usual cases need no look at the ranges: select comes back after current ends, or inside its one range
+    if (select->next > current->last_range->to ||
+        (current->ranges->count == 1 && select->next < current->last_range->to)) {
+        return interval_free_until(c, select->next);
+    }
+    return interval_next_intersect(c, current, select->interval);
+}
+
 // the position up to which each register is free for current
 static void free_positions(closure_t *c, allocate_t *a, int *free_pos) {
-    memset(free_pos, -1, sizeof(int) * UINT8_MAX);
+    memset(free_pos, -1, sizeof(int) * alloc_reg_count());
 
     for (int i = 1; i < alloc_reg_count(); ++i) {
         reg_t *reg = alloc_regs[i];
@@ -629,23 +616,21 @@ static void free_positions(closure_t *c, allocate_t *a, int *free_pos) {
     }
 
     // active(已经分配到了 reg) interval 不予分配，所以 pos 设置为 0
-    LINKED_FOR(a->active) {
-        interval_t *select = LINKED_VALUE();
-        if (select->alloc_type != a->current->alloc_type) {
-            continue;
+    for (int i = 0; i < a->active.count; ++i) {
+        live_t *select = &a->active.items[i];
+        if (select->alloc_type == a->current->alloc_type) {
+            set_pos(free_pos, select->assigned, 0);
         }
-        set_pos(free_pos, select->assigned, 0);
     }
 
     // ssa 表单中不会因为 redefine 产生 lifetime hole，只会由于 if-else block 产生少量的 hole
-    LINKED_FOR(a->inactive) {
-        interval_t *select = LINKED_VALUE();
-        if (select->alloc_type != a->current->alloc_type) {
+    for (int i = 0; i < a->inactive.count; ++i) {
+        live_t *select = &a->inactive.items[i];
+        if (select->alloc_type != a->current->alloc_type || free_pos[select->assigned] == 0) {
             continue;
         }
 
-        int pos = interval_next_intersect(c, a->current, select);
-        //        int old_pos = old_interval_next_intersect(c, a->current, select);
+        int pos = inactive_free_until(c, a->current, select);
         assert(pos);
         // potions 表示两个 interval 重合，重合点之前都是可以自由分配的区域
         set_pos(free_pos, select->assigned, pos);
@@ -711,7 +696,7 @@ static bool allocate_whole_free_reg(closure_t *c, allocate_t *a) {
         sort_to_unhandled(a->unhandled, interval_split_at(c, a->current, split));
     }
     assign_interval(c, a, a->current, reg_id);
-    linked_push(a->active, a->current);
+    live_push(&a->active, live_of(a->current));
     return true;
 }
 
@@ -740,7 +725,6 @@ bool allocate_free_reg(closure_t *c, allocate_t *a) {
     if (first_use->kind != ALLOC_KIND_MUST && free_pos[reg_id] < a->current->last_range->to &&
         free_pos[reg_id] - a->current->first_range->from < ALLOC_USE_MIN) {
         spill_interval(c, a, a->current, 0);
-        linked_push(a->handled, a->current);
         return true;
     }
 
@@ -754,7 +738,6 @@ bool allocate_free_reg(closure_t *c, allocate_t *a) {
         }
 
         spill_interval(c, a, a->current, 0);
-        linked_push(a->handled, a->current);
         return true;
     }
 
@@ -779,7 +762,7 @@ bool allocate_free_reg(closure_t *c, allocate_t *a) {
     }
 
     assign_interval(c, a, a->current, reg_id);
-    linked_push(a->active, a->current);
+    live_push(&a->active, live_of(a->current));
     return true;
 }
 
@@ -818,8 +801,8 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
     // by the next iteration
     bool carried[UINT8_MAX] = {false};
     // 遍历固定寄存器(active) TODO 固定间隔也进不来呀？
-    LINKED_FOR(a->active) {
-        interval_t *select = LINKED_VALUE();
+    for (int i = 0; i < a->active.count; ++i) {
+        interval_t *select = a->active.items[i].interval;
         if (select->alloc_type != a->current->alloc_type) {
             continue;
         }
@@ -860,15 +843,14 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
     // 遍历非固定寄存器(active intersect current)
     // 如果 lifetime hole 没有和 current intersect 在 allocate free 的时候已经用完了
     int pos;
-    LINKED_FOR(a->inactive) {
-        interval_t *select = LINKED_VALUE();
+    for (int i = 0; i < a->inactive.count; ++i) {
+        interval_t *select = a->inactive.items[i].interval;
         if (select->alloc_type != a->current->alloc_type) {
             continue;
         }
         assert(a->current->index != select->index);
 
-        pos = interval_next_intersect(c, a->current, select);
-        //        int old_pos = old_interval_next_intersect(c, a->current, select);
+        pos = inactive_free_until(c, a->current, &a->inactive.items[i]);
         assert(pos);
 
         if (select->fixed) {
@@ -930,8 +912,8 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
         // 不过 block_use[reg_id] 则是大于 current->last_range->to，所以可以将整个寄存器直接分配给 current， 不用考虑 block 的问题
         // 所有和 current intersecting 的 interval 都需要在 current start 之前 split 并且 spill 到内存中
         // 当然，如果 spilt child interval 存在 use pos 必须要加载 reg, 则需要二次 spilt into unhandled
-        LINKED_FOR(a->active) {
-            interval_t *i = LINKED_VALUE();
+        for (int k = 0; k < a->active.count; ++k) {
+            interval_t *i = a->active.items[k].interval;
             if (i->assigned != reg_id) {
                 continue;
             }
@@ -944,10 +926,11 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
             // 寄存器分配给了 current, 所以需要将 i 在 first_form 之前的部分 spill 到内存中
             // first_use 表示必须在 first_use 之前 spill, 否则会影响 current 使用 reg_id
             spill_interval(c, a, i, first_from);
+            a->active.items[k] = live_of(i);
         }
 
-        LINKED_FOR(a->inactive) {
-            interval_t *i = LINKED_VALUE();
+        for (int k = 0; k < a->inactive.count; ++k) {
+            interval_t *i = a->inactive.items[k].interval;
             if (i->assigned != reg_id) {
                 continue;
             }
@@ -957,6 +940,7 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
 
             if (!i->fixed) {
                 spill_interval(c, a, i, first_from);
+                a->inactive.items[k] = live_of(i);
             }
         }
 
@@ -969,15 +953,16 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
         // 虽然 first use pos < reg_index 对应的 interval 的使用位置，但是
         // current start ~ end 之间被 block_pos 所截断，所以必须 split  current in block pos 之前, child in to unhandled list
         // split and spill interval active/inactive intervals for reg
-        LINKED_FOR(a->active) {
-            interval_t *i = LINKED_VALUE();
+        for (int k = 0; k < a->active.count; ++k) {
+            interval_t *i = a->active.items[k].interval;
             if (i->assigned != reg_id) {
                 continue;
             }
             spill_interval(c, a, i, first_from);
+            a->active.items[k] = live_of(i);
         }
-        LINKED_FOR(a->inactive) {
-            interval_t *i = LINKED_VALUE();
+        for (int k = 0; k < a->inactive.count; ++k) {
+            interval_t *i = a->inactive.items[k].interval;
             if (i->assigned != reg_id) {
                 continue;
             }
@@ -988,6 +973,7 @@ bool allocate_block_reg(closure_t *c, allocate_t *a) {
             }
 
             spill_interval(c, a, i, first_from);
+            a->inactive.items[k] = live_of(i);
         }
 
         // split current at block_pos(block pos 必须强制溢出)

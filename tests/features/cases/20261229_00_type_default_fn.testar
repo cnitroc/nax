@@ -1,0 +1,96 @@
+=== test_default_fn
+--- main.n
+errdef ZERO
+
+type show_t = interface{
+    fn show():string
+}
+
+fn id<T>(T a):T {
+    return a
+}
+
+type box_t: show_t = struct{
+    int a = id<int>(3)
+    fn(int):int f = twice
+}
+
+fn box_t.show(&self):string {
+    return 'box'
+}
+
+// a declaration instantiates pair_t, which needs twice and id
+type pair_t<T> = struct{
+    T a
+    fn(int):int f = twice
+    int b = id<int>(4)
+    u8 c = id<u8>(6)
+}
+
+fn take(int k, pair_t<int> p):int {
+    return p.f(p.b) + p.a + k
+}
+
+fn half(pair_t<int> p):int! {
+    if p.a == 0 {
+        throw ZERO
+    }
+    return p.f(p.b) / 2
+}
+
+fn make(int a):pair_t<int>! {
+    return pair_t<int>{a: a}
+}
+
+fn pair_t<T>.sum(&self, pair_t<bool> x):int {
+    return self.f(self.b) + x.f(1)
+}
+
+fn box_t.join(&self, pair_t<string> p):int! {
+    return p.f(self.a)
+}
+
+fn twice(int a):int {
+    return a * 2
+}
+
+fn main():void! {
+    var b = new box_t()
+    show_t s = b
+    println(b.a, b.f(4), s.show())
+
+    var p = make(5)
+    println(take(1, p), half(p), p.c)
+    println(half(make(0)) catch e { 7 })
+
+    var q = new pair_t<int>(a = 5)
+    println(q.sum(pair_t<bool>{a: true}), b.join(pair_t<string>{a: 'x'}))
+}
+
+--- output.txt
+3 8 box
+14 4 6
+7
+10 6
+
+=== test_default_fn_error
+--- main.n
+type pair_t<T> = struct{
+    T a
+    int b = name()
+}
+
+fn take(pair_t<int> p):int {
+    return p.b
+}
+
+fn name():string {
+    return 'x'
+}
+
+fn main() {
+    println(take(pair_t<int>{a: 1}))
+}
+
+--- output.txt
+nax-test/main.n:3:16: type inconsistency, expect=int(i64), actual=string
