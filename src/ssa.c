@@ -741,27 +741,3 @@ lir_var_t *ssa_phi_body_of(slice_t *phi_body, slice_t *preds, basic_block_t *gui
 
     return phi_body->take[index];
 }
-
-void live_remove(table_t *t, slice_t *lives, lir_var_t *var) {
-    if (!table_exist(t, var->ident)) {
-        return;
-    }
-
-    for (int i = 0; i < lives->count; ++i) {
-        lir_var_t *item = lives->take[i];
-        if (str_equal(item->ident, var->ident)) {
-            slice_remove(lives, i);
-            break;
-        }
-    }
-    table_delete(t, var->ident);
-}
-
-void live_add(table_t *t, slice_t *lives, lir_var_t *var) {
-    if (table_exist(t, var->ident)) {
-        return;
-    }
-
-    slice_push(lives, var);
-    table_set(t, var->ident, var);
-}

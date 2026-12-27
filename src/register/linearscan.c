@@ -173,7 +173,7 @@ static void linear_posthandle(closure_t *c, slice_t *origin_blocks) {
  */
 static void linear_prehandle(closure_t *c) {
     // collect var defs
-    table_t *var_table = table_new();
+    var_map_t *seen = var_map_new(c);
     c->var_defs = slice_new();
 
     for (int i = 0; i < c->blocks->count; ++i) {
@@ -188,12 +188,12 @@ static void linear_prehandle(closure_t *c) {
             slice_t *vars = extract_var_operands(op, FLAG(LIR_FLAG_DEF));
             for (int j = 0; j < vars->count; ++j) {
                 lir_var_t *var = vars->take[j];
-                if (table_exist(var_table, var->ident)) {
+                if (var_map_get(seen, var)) {
                     continue;
                 }
 
                 slice_push(c->var_defs, var);
-                table_set(var_table, var->ident, var);
+                var_map_set(seen, var, var);
             }
             slice_free(vars);
 
@@ -213,8 +213,8 @@ static void mark_stack_remat(closure_t *c) {
     if (c->fndef->is_naked || c->fndef->is_asm) {
         return;
     }
-    table_t *leas = table_new(); // ident -> the LEA that defines it
-    table_t *bad = table_new(); // ident -> 1, not rematerialized
+    var_map_t *leas = var_map_new(c); // the LEA that defines the var
+    var_map_t *bad = var_map_new(c); // 1, not rematerialized
     for (int i = 0; i < c->blocks->count; ++i) {
         basic_block_t *block = c->blocks->take[i];
         for (linked_node *n = linked_first(block->operations); n->value; n = n->succ) {
@@ -225,10 +225,10 @@ static void mark_stack_remat(closure_t *c) {
             slice_t *defs = extract_var_operands(op, FLAG(LIR_FLAG_DEF));
             for (int j = 0; j < defs->count; ++j) {
                 lir_var_t *var = defs->take[j];
-                if (addr && var == op->output->value && !var->must_hint && !table_exist(leas, var->ident)) {
-                    table_set(leas, var->ident, op);
+                if (addr && var == op->output->value && !var->must_hint && !var_map_get(leas, var)) {
+                    var_map_set(leas, var, op);
                 } else {
-                    table_set(bad, var->ident, (void *) 1);
+                    var_map_set(bad, var, (void *) 1);
                 }
             }
             slice_free(defs);
@@ -236,7 +236,7 @@ static void mark_stack_remat(closure_t *c) {
                 (op->code == LIR_OPCODE_LEA && op->first && op->first->assert_type == LIR_OPERAND_VAR)) {
                 slice_t *uses = extract_var_operands(op, FLAG(LIR_FLAG_USE));
                 for (int j = 0; j < uses->count; ++j) {
-                    table_set(bad, ((lir_var_t *) uses->take[j])->ident, (void *) 1);
+                    var_map_set(bad, uses->take[j], (void *) 1);
                 }
                 slice_free(uses);
             }
@@ -249,8 +249,8 @@ static void mark_stack_remat(closure_t *c) {
             slice_t *vars = extract_var_operands(op, FLAG(LIR_FLAG_DEF) | FLAG(LIR_FLAG_USE));
             for (int j = 0; j < vars->count; ++j) {
                 lir_var_t *var = vars->take[j];
-                lir_op_t *lea = table_get(leas, var->ident);
-                if (!lea || table_exist(bad, var->ident)) {
+                lir_op_t *lea = var_map_get(leas, var);
+                if (!lea || var_map_get(bad, var)) {
                     continue;
                 }
                 var->flag |= FLAG(LIR_FLAG_CONST);
@@ -262,8 +262,6 @@ static void mark_stack_remat(closure_t *c) {
             slice_free(vars);
         }
     }
-    table_free(leas);
-    table_free(bad);
 }
 
 /**
@@ -445,14 +443,14 @@ static bool op_reads_reg(lir_op_t *op, reg_t *reg) {
     return false;
 }
 
-static void count_var_uses(table_t *uses, lir_operand_t *operand) {
+static void count_var_uses(var_map_t *uses, lir_operand_t *operand) {
     slice_t *vars = recursion_extract_operands(operand, FLAG(LIR_OPERAND_REG) | FLAG(LIR_OPERAND_VAR) |
                                                                 FLAG(LIR_OPERAND_STACK));
     for (int i = 0; i < vars->count; ++i) {
         lir_operand_t *o = vars->take[i];
         lir_var_t *var = o->assert_type == LIR_OPERAND_VAR ? o->value : o->ref_var;
         if (var) {
-            table_incr(uses, var->ident);
+            var_map_add(uses, var, 1);
         }
     }
     slice_free(vars);
@@ -464,13 +462,12 @@ static void count_var_uses(table_t *uses, lir_operand_t *operand) {
  * right where the phi wants it
  */
 static void coalesce_def_moves(closure_t *c) {
-    table_t *uses = table_new();
+    var_map_t *uses = var_map_new(c);
     for (int i = 0; i < c->blocks->count; ++i) {
         basic_block_t *block = c->blocks->take[i];
         for (linked_node *n = linked_first(block->operations); n->value; n = n->succ) {
             lir_op_t *op = n->value;
             if (op->code == LIR_OPCODE_RAW_ASM) {
-                table_free(uses);
                 return;
             }
             count_var_uses(uses, op->first);
@@ -495,7 +492,7 @@ static void coalesce_def_moves(closure_t *c) {
             reg_t *from = move->first->value;
             reg_t *to = move->output->value;
             if (reg_equals(from, to) || from->size != to->size ||
-                table_count(uses, ((lir_var_t *) move->first->ref_var)->ident) != 1) {
+                var_map_count(uses, move->first->ref_var) != 1) {
                 continue;
             }
             // back to the def, through ops that leave the target alone
@@ -568,7 +565,6 @@ static void coalesce_def_moves(closure_t *c) {
             n = next;
         }
     }
-    table_free(uses);
 }
 
 /**

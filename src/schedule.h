@@ -31,6 +31,7 @@ typedef enum {
 typedef struct {
     lir_op_t *op; // 指向的 LIR 指令
     linked_node *node; // 在 operations 链表中的节点
+    int segment; // the segment it was made for, counted over the closure
     schedule_score_t score; // 指令评分
     int dep_count; // 未满足的前驱依赖数量
     slice_t *successors; // 后继节点列表 (依赖当前指令的指令)
@@ -40,18 +41,24 @@ typedef struct {
     int priority; // 关键路径优先级 (到出口的最大加权路径长度)
 } schedule_node_t;
 
+// what the ops of a segment did with a register so far
+typedef struct {
+    int segment; // the segment this is about, of an older one it is stale
+    schedule_node_t *def; // the last op that writes it
+    slice_t *readers; // the nodes that read it since
+} schedule_reg_t;
+
 /**
- * 调度上下文 - 用于单个基本块的调度
+ * 调度上下文 - of a closure, the slices and last_mem are those of the segment at hand
  */
 typedef struct {
-    basic_block_t *block; // 当前基本块
     slice_t *nodes; // 所有调度节点
     slice_t *ready; // 就绪队列 (依赖已满足的节点)
     slice_t *result; // 调度结果
-    table_t *var_def_table; // 变量定义位置表 (var_ident -> node)
-    table_t *last_mem_op; // 最后的内存操作节点
-    table_t *reg_def_table; // 寄存器定义位置表 (reg_index -> node)
-    table_t *reg_use_table; // reg key -> slice_t* of the nodes that read the register since its last def
+    int segment;
+    var_map_t *var_defs; // the last node that writes the var, stale when it is of an older segment
+    schedule_reg_t regs[2][UINT8_MAX + 1]; // float or not, hardware index
+    schedule_node_t *last_mem; // 最后的内存操作节点
 } schedule_ctx_t;
 
 /**

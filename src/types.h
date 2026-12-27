@@ -336,8 +336,8 @@ typedef struct basic_block_t {
     slice_t *loop_ends; // 仅 loop header 有这个值
 
     slice_t *live_out;
-    table_t *use_count; // peephole: var->ident -> use count (intptr_t)
-    table_t *reads_outside; // peephole: var->ident -> its reads in the other blocks of the fn
+    struct var_counts *use_count; // peephole: the reads of each var in the block
+    struct var_counts *reads_outside; // peephole: its reads in the other blocks of the fn
     slice_t *ssa_live_in; // ssa 阶段计算的精确 live in
     // 一个变量如果在当前块被使用，或者再当前块的后继块中被使用，则其属于入口活跃
     slice_t *alloc_live_in; // reg alloc interval build 阶段产生临时 live in，未计算循环产生的 live in 所以是不完整的
@@ -651,7 +651,11 @@ typedef struct closure_t {
     table_t *match_has_ret; // 记录 match 表达式是否有返回值
 
     basic_block_t *entry; // 基本块入口, 指向 blocks[0]
-    table_t *interval_table; // key 包括 fixed register as 和 variable.ident
+    interval_t **intervals; // by lir_var_id, of the vars and of the registers under their names: interval_of
+    uint32_t intervals_cap;
+    interval_t *reg_intervals[UINT8_MAX]; // by alloc_id
+    linked_node **op_nodes; // by op id, the first op of its block after the id, see block_insert_mov
+    int op_nodes_count;
     int interval_count; // 虚拟寄存器的偏移量 从 40 开始算，在这之前都是物理寄存器
 
     // 定义环境

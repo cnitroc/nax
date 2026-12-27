@@ -382,6 +382,161 @@ static inline uint32_t lir_var_id(closure_t *c, lir_var_t *var) {
     return var->id ? var->id : lir_var_number(c, var);
 }
 
+// a pointer a pass keeps for each var of a closure, NULL until it is set
+typedef struct {
+    closure_t *c;
+    void **at; // by lir_var_id
+    uint32_t cap;
+} var_map_t;
+
+static inline var_map_t *var_map_new(closure_t *c) {
+    var_map_t *map = NEW(var_map_t);
+    map->c = c;
+    map->cap = c->var_count + 1;
+    map->at = calloc(map->cap, sizeof(void *));
+    return map;
+}
+
+// where the pointer of var is, a pass may name a var it made after var_map_new
+static inline void **var_map_at(var_map_t *map, lir_var_t *var) {
+    uint32_t id = lir_var_id(map->c, var);
+    if (id >= map->cap) {
+        uint32_t cap = map->cap * 2 > id ? map->cap * 2 : id + 1;
+        map->at = realloc(map->at, cap * sizeof(void *));
+        memset(map->at + map->cap, 0, (cap - map->cap) * sizeof(void *));
+        map->cap = cap;
+    }
+    return &map->at[id];
+}
+
+static inline void *var_map_get(var_map_t *map, lir_var_t *var) {
+    return *var_map_at(map, var);
+}
+
+static inline void var_map_set(var_map_t *map, lir_var_t *var, void *value) {
+    *var_map_at(map, var) = value;
+}
+
+static inline intptr_t var_map_count(var_map_t *map, lir_var_t *var) {
+    return (intptr_t) var_map_get(map, var);
+}
+
+// add delta to the count of var: its count now
+static inline intptr_t var_map_add(var_map_t *map, lir_var_t *var, intptr_t delta) {
+    void **at = var_map_at(map, var);
+    *at = (void *) ((intptr_t) *at + delta);
+    return (intptr_t) *at;
+}
+
+// a count for each var of a closure, a new round starts them all at 0
+typedef struct var_counts {
+    closure_t *c;
+    uint64_t *at; // by lir_var_id: the round of the count in the upper half, the count in the lower one
+    uint32_t cap;
+    uint32_t round;
+} var_counts_t;
+
+static inline var_counts_t *var_counts_new(closure_t *c) {
+    var_counts_t *counts = NEW(var_counts_t);
+    counts->c = c;
+    counts->cap = c->var_count + 1;
+    counts->at = calloc(counts->cap, sizeof(uint64_t));
+    counts->round = 1;
+    return counts;
+}
+
+static inline uint32_t var_counts_get(var_counts_t *counts, lir_var_t *var) {
+    uint32_t id = lir_var_id(counts->c, var);
+    return id < counts->cap && counts->at[id] >> 32 == counts->round ? (uint32_t) counts->at[id] : 0;
+}
+
+// add delta to the count of var, which never goes below 0
+static inline void var_counts_add(var_counts_t *counts, lir_var_t *var, int delta) {
+    uint32_t id = lir_var_id(counts->c, var);
+    if (id >= counts->cap) {
+        uint32_t cap = counts->cap * 2 > id ? counts->cap * 2 : id + 1;
+        counts->at = realloc(counts->at, cap * sizeof(uint64_t));
+        memset(counts->at + counts->cap, 0, (cap - counts->cap) * sizeof(uint64_t));
+        counts->cap = cap;
+    }
+    counts->at[id] = (uint64_t) counts->round << 32 | (var_counts_get(counts, var) + (uint32_t) delta);
+}
+
+// which ops of a closure name a var
+typedef struct {
+    uint32_t defs; // how many ops make it
+    uint32_t def; // the last op that does, its place + 1, 0 for none
+    uint32_t params; // how many params of the closure it is, 1 or 0
+    uint32_t names; // how many operands name it, FN_BEGIN aside
+    uint32_t uses; // the ops that name it, each once: op_index_t.places[uses, uses_end), rising
+    uint32_t uses_end;
+} var_ops_t;
+
+/**
+ * Where the vars of a closure are named, over an array of its ops: gathered in one pass, so that a question about one
+ * var looks at the ops that name it and not at the whole closure. It holds until an op changes.
+ */
+typedef struct {
+    closure_t *c;
+    lir_op_t **ops;
+    var_ops_t *vars; // by lir_var_id
+    uint32_t vars_cap;
+    uint32_t vars_count;
+    uint32_t *places;
+    uint32_t places_cap;
+} op_index_t;
+
+op_index_t *op_index_new(closure_t *c);
+
+// over the n ops, those in dead left out. nops: a NOP that has an output makes that var
+void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool nops);
+
+// the ops that name var, one that no op named when the index was built has none
+static inline var_ops_t op_index_get(op_index_t *x, uint32_t id) {
+    return id < x->vars_count ? x->vars[id] : (var_ops_t) {0};
+}
+
+/**
+ * The vars that point into one aggregate: root itself at 0, and those a MOVE d or a LEA [d + k] makes from one of
+ * them, at their offset in it.
+ */
+typedef struct {
+    var_map_t *at; // offset << 1 | 1
+    uint32_t *ids; // the vars in it, in the order they were added
+    int count;
+    int cap;
+} derived_t;
+
+derived_t *derived_new(closure_t *c);
+
+// empty but for root at 0
+void derived_start(derived_t *d, lir_var_t *root);
+
+void derived_add(derived_t *d, lir_var_t *var, int64_t offset);
+
+static inline bool derived_has(derived_t *d, lir_var_t *var) {
+    return var_map_get(d->at, var) != NULL;
+}
+
+// when o is a var of d: true, and where it points in *offset
+static inline bool derived_offset(derived_t *d, lir_operand_t *o, int64_t *offset) {
+    if (!o || o->assert_type != LIR_OPERAND_VAR) {
+        return false;
+    }
+    intptr_t value = var_map_count(d->at, o->value);
+    if (!value) {
+        return false;
+    }
+    *offset = (int64_t) value >> 1;
+    return true;
+}
+
+// the interval of var, NULL when interval_build made none
+static inline interval_t *interval_of(closure_t *c, lir_var_t *var) {
+    uint32_t id = lir_var_id(c, var);
+    return id < c->intervals_cap ? c->intervals[id] : NULL;
+}
+
 lir_operand_t *lir_reg_operand(uint8_t index, type_t t);
 
 /**
@@ -1790,7 +1945,7 @@ static inline bool lir_is_mem(lir_operand_t *operand) {
  * @return
  */
 static inline int64_t var_stack_slot(closure_t *c, lir_var_t *var) {
-    interval_t *i = table_get(c->interval_table, var->ident);
+    interval_t *i = interval_of(c, var);
     assert(i);
     assert(i->stack_slot);
     assert(*i->stack_slot != 0);

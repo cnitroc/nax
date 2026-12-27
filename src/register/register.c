@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <ctype.h>
 
-table_t *reg_table; // 根据 index 和 size 定位具体的寄存器
+reg_t *reg_by_size[3][UINT8_MAX + 1][8];
 slice_t *regs;
 reg_t *alloc_regs[UINT8_MAX];
 
@@ -38,16 +38,17 @@ reg_t *reg_select2(uint8_t index, lir_flag_t alloc_type, uint8_t size) {
 }
 
 
-char *reg_table_key(lir_flag_t alloc_type, uint8_t index, uint8_t size) {
-    int64_t int_key = (int64_t) index << 8;
-    int64_t alloc_type_flag = (int64_t) alloc_type << 16;
-    int_key |= alloc_type_flag;
-    int_key |= size;
-    return itoa(int_key);
+// 0 for a register the allocator knows nothing of, such as rip
+static int reg_class(lir_flag_t alloc_type) {
+    return alloc_type == LIR_FLAG_ALLOC_INT ? 1 : alloc_type == LIR_FLAG_ALLOC_FLOAT ? 2
+                                                                                     : 0;
 }
 
 reg_t *reg_find(lir_flag_t alloc_type, uint8_t index, size_t size) {
-    return table_get(reg_table, reg_table_key(alloc_type, index, size));
+    if (size == 0 || size > ZWORD || (size & (size - 1)) != 0) {
+        return NULL;
+    }
+    return reg_by_size[reg_class(alloc_type)][index][__builtin_ctzll(size)];
 }
 
 /**
@@ -91,7 +92,8 @@ reg_t *reg_new(char *name, uint8_t index, lir_flag_t alloc_type, uint8_t size, u
         alloc_regs[reg_id] = reg;
     }
 
-    table_set(reg_table, reg_table_key(alloc_type, index, size), reg);
+    assert(size > 0 && size <= ZWORD && (size & (size - 1)) == 0);
+    reg_by_size[reg_class(alloc_type)][index][__builtin_ctz(size)] = reg;
     slice_push(regs, reg);
     return reg;
 }

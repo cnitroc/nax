@@ -6,7 +6,7 @@
 // 公共窥孔优化函数
 
 // add delta to the count of each var the operand reads, the ones extract_op_operands gives for LIR_FLAG_USE
-static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand, intptr_t delta) {
+static inline void peephole_count_operand(var_counts_t *reads, lir_operand_t *operand, int delta) {
     if (!operand) {
         return;
     }
@@ -14,7 +14,7 @@ static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand
         case LIR_OPERAND_VAR: {
             lir_var_t *var = operand->value;
             if (var->flag & FLAG(LIR_FLAG_USE)) {
-                table_add(reads, var->ident, delta);
+                var_counts_add(reads, var, delta);
             }
             return;
         }
@@ -38,7 +38,7 @@ static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand
             for (int i = 0; i < vars->count; ++i) {
                 lir_var_t *var = vars->take[i];
                 if (var->flag & FLAG(LIR_FLAG_USE)) {
-                    table_add(reads, var->ident, delta);
+                    var_counts_add(reads, var, delta);
                 }
             }
             return;
@@ -49,7 +49,7 @@ static inline void peephole_count_operand(table_t *reads, lir_operand_t *operand
 }
 
 // add delta to the count of each var an op reads, a phi included: it reads its body on the edges into its block
-static inline void peephole_count_reads(table_t *reads, lir_op_t *op, intptr_t delta) {
+static inline void peephole_count_reads(var_counts_t *reads, lir_op_t *op, int delta) {
     peephole_count_operand(reads, op->output, delta);
     peephole_count_operand(reads, op->first, delta);
     peephole_count_operand(reads, op->second, delta);
@@ -57,8 +57,8 @@ static inline void peephole_count_reads(table_t *reads, lir_op_t *op, intptr_t d
 }
 
 // the reads of each var in the fn, lower's vars included: what the live sets of ssa do not know
-static inline table_t *peephole_fn_reads(closure_t *c) {
-    table_t *reads = table_new();
+static inline var_counts_t *peephole_fn_reads(closure_t *c) {
+    var_counts_t *reads = var_counts_new(c);
     for (int i = 0; i < c->blocks->count; ++i) {
         basic_block_t *block = c->blocks->take[i];
         LINKED_FOR(block->operations) {
@@ -78,30 +78,15 @@ static inline table_t *peephole_fn_reads(closure_t *c) {
  * old uses, and an op the loop inserted contributes none.
  */
 static inline void peephole_build_use_count(basic_block_t *block, slice_t *ops) {
-    if (block->use_count) {
-        table_free(block->use_count);
-    }
-
-    block->use_count = table_new();
-
+    block->use_count->round++;
     for (int i = 0; i < ops->count; ++i) {
         peephole_count_reads(block->use_count, ops->take[i], 1);
     }
 }
 
-/**
- * 重置 block 的 use_count 表（优化后需要重新构建）
- */
-static inline void peephole_free_use_count(basic_block_t *block) {
-    if (block->use_count != NULL) {
-        table_free(block->use_count);
-        block->use_count = NULL;
-    }
-}
-
 // var is read by `uses` ops of the fn at most
-static inline bool peephole_reads_at_most(basic_block_t *block, lir_var_t *var, intptr_t uses) {
-    return table_count(block->use_count, var->ident) + table_count(block->reads_outside, var->ident) <= uses;
+static inline bool peephole_reads_at_most(basic_block_t *block, lir_var_t *var, uint32_t uses) {
+    return var_counts_get(block->use_count, var) + var_counts_get(block->reads_outside, var) <= uses;
 }
 
 // no op of the fn but the one that reads var here: the op that writes it can go

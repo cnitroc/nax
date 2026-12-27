@@ -149,8 +149,6 @@ void symbol_init() {
 
 static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void *ast_value, bool is_local,
                                          module_t *owner, bool is_pub) {
-    bool overlay = table_exist(symbol_table, ident);
-
     symbol_t *s = NEW(symbol_t);
     s->ident = ident;
     s->type = type;
@@ -158,7 +156,7 @@ static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void 
     s->is_local = is_local;
     s->owner = owner;
     s->is_pub = is_pub;
-    table_set(symbol_table, ident, s);
+    bool is_new = table_set(symbol_table, ident, s);
 
     if (type == SYMBOL_FN) {
         slice_push(symbol_fn_list, s);
@@ -172,11 +170,7 @@ static symbol_t *symbol_table_set_scoped(string ident, symbol_type_t type, void 
         slice_push(symbol_typedef_list, s);
     }
 
-    if (overlay) {
-        return NULL;
-    }
-
-    return s;
+    return is_new ? s : NULL;
 }
 
 symbol_t *symbol_table_set(string ident, symbol_type_t type, void *ast_value, bool is_local) {
@@ -204,7 +198,6 @@ symbol_t *symbol_table_get(char *ident) {
 
     // 引用计数
     s->ref_count += 1;
-    table_set(symbol_table, ident, s);
 
     return s;
 }

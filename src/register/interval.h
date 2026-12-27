@@ -21,7 +21,7 @@ static inline bool interval_keep_callee_saved(closure_t *c) {
 slice_t *interval_block_order(closure_t *c);
 
 /**
- * 倒序遍历排好序，编好号的 block 和 operation 构造 interval 并添加到 closure_t->interval_table 中
+ * 倒序遍历排好序，编好号的 block 和 operation 构造 interval 并添加到 closure_t->intervals 中
  * @param c
  */
 void interval_build(closure_t *c);
@@ -44,7 +44,7 @@ interval_t *interval_new(closure_t *c);
 void interval_add_range(closure_t *c, interval_t *i, int from, int to);
 
 /**
- * 添加 use_position 到 c->interval_table[var->ident].user_positions 中
+ * 添加 use_position 到 interval_of(c, var)->use_pos_list 中
  * @param c
  * @param i
  * @param position

@@ -32,7 +32,6 @@ closure_t *lir_closure_new(ast_fndef_t *fndef) {
 
     c->match_has_ret = table_new();
 
-    c->interval_table = table_new();
 
     // 在需要使用的时候再初始化
     //    c->closure_vars = slice_new();
@@ -63,6 +62,129 @@ uint32_t lir_var_number(closure_t *c, lir_var_t *var) {
         table_set(c->var_ids, var->ident, (void *) (intptr_t) var->id);
     }
     return var->id;
+}
+
+op_index_t *op_index_new(closure_t *c) {
+    op_index_t *x = NEW(op_index_t);
+    x->c = c;
+    return x;
+}
+
+// the var of each name and the place of its op, in the order of the ops: the scratch of op_index_build
+static _Thread_local struct {
+    uint32_t *var;
+    uint32_t *at;
+    uint32_t cap;
+    slice_t *vars;
+} op_names;
+
+void op_index_build(op_index_t *x, lir_op_t **ops, const bool *dead, int n, bool nops) {
+    closure_t *c = x->c;
+    x->ops = ops;
+    if (!op_names.vars) {
+        op_names.vars = slice_new();
+    }
+    slice_t *vars = op_names.vars;
+    uint32_t names = 0;
+    for (int i = 0; i < n; ++i) {
+        if (dead && dead[i]) {
+            continue;
+        }
+        lir_op_vars(ops[i], LIR_VAR_ANY, vars);
+        bool params = ops[i]->code == LIR_OPCODE_FN_BEGIN;
+        if (names + (uint32_t) vars->count > op_names.cap) {
+            op_names.cap = (names + vars->count) * 2 + 1024;
+            op_names.var = realloc(op_names.var, op_names.cap * sizeof(uint32_t));
+            op_names.at = realloc(op_names.at, op_names.cap * sizeof(uint32_t));
+        }
+        for (int k = 0; k < vars->count; ++k) {
+            uint32_t id = lir_var_id(c, vars->take[k]);
+            if (!params) {
+                op_names.var[names] = id;
+                op_names.at[names++] = i;
+            }
+        }
+    }
+
+    // every var of the ops has its number now
+    x->vars_count = c->var_count + 1;
+    if (x->vars_count > x->vars_cap) {
+        x->vars_cap = x->vars_count;
+        x->vars = calloc(x->vars_cap, sizeof(var_ops_t));
+    } else {
+        memset(x->vars, 0, x->vars_count * sizeof(var_ops_t));
+    }
+
+    // the ops of each var: how many, then where its range starts, then the places. Until the ranges are known `uses` is
+    // the last op that named it, + 1
+    uint32_t places = 0;
+    for (uint32_t k = 0; k < names; ++k) {
+        var_ops_t *v = &x->vars[op_names.var[k]];
+        v->names++;
+        if (v->uses == op_names.at[k] + 1) {
+            op_names.var[k] = 0; // a var the op names again
+            continue;
+        }
+        v->uses = op_names.at[k] + 1;
+        v->uses_end++;
+        places++;
+    }
+    if (places > x->places_cap) {
+        x->places_cap = places;
+        x->places = malloc(places * sizeof(uint32_t));
+    }
+    uint32_t start = 0;
+    for (uint32_t id = 1; id < x->vars_count; ++id) {
+        var_ops_t *v = &x->vars[id];
+        uint32_t count = v->uses_end;
+        v->uses = v->uses_end = start;
+        start += count;
+    }
+    for (uint32_t k = 0; k < names; ++k) {
+        if (op_names.var[k]) {
+            x->places[x->vars[op_names.var[k]].uses_end++] = op_names.at[k];
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        lir_op_t *op = ops[i];
+        if ((dead && dead[i]) || !op->output) {
+            continue;
+        }
+        if (op->code == LIR_OPCODE_FN_BEGIN && op->output->assert_type == LIR_OPERAND_PARAMS) {
+            slice_t *params = op->output->value;
+            for (int k = 0; k < params->count; ++k) {
+                x->vars[lir_var_id(c, params->take[k])].params++;
+            }
+        } else if (op->output->assert_type == LIR_OPERAND_VAR && (nops || op->code != LIR_OPCODE_NOP)) {
+            var_ops_t *v = &x->vars[lir_var_id(c, op->output->value)];
+            v->defs++;
+            v->def = i + 1;
+        }
+    }
+}
+
+derived_t *derived_new(closure_t *c) {
+    derived_t *d = NEW(derived_t);
+    d->at = var_map_new(c);
+    return d;
+}
+
+void derived_start(derived_t *d, lir_var_t *root) {
+    for (int i = 0; i < d->count; ++i) {
+        d->at->at[d->ids[i]] = NULL;
+    }
+    d->count = 0;
+    derived_add(d, root, 0);
+}
+
+void derived_add(derived_t *d, lir_var_t *var, int64_t offset) {
+    var_map_set(d->at, var, (void *) (intptr_t) (offset * 2 + 1));
+    if (d->count == d->cap) {
+        d->cap = d->cap * 2 + 8;
+        d->ids = realloc(d->ids, d->cap * sizeof(uint32_t));
+    }
+    d->ids[d->count++] = lir_var_id(d->at->c, var);
 }
 
 lir_operand_t *lir_reg_operand(uint8_t index, type_t t) {

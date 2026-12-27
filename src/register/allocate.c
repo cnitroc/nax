@@ -2,29 +2,38 @@
 #include "src/error.h"
 #include <assert.h>
 
+// the order allocate_walk takes the intervals in: by where they start, of two at one place the one made later first
+static bool unhandled_before(interval_t *a, interval_t *b) {
+    return a->first_range->from < b->first_range->from ||
+           (a->first_range->from == b->first_range->from && a->index > b->index);
+}
+
+static int unhandled_compare(const void *a, const void *b) {
+    interval_t *x = *(interval_t **) a;
+    interval_t *y = *(interval_t **) b;
+    return x == y ? 0 : unhandled_before(x, y) ? -1
+                                               : 1;
+}
+
 /**
  * 根据 interval 列表 初始化 unhandled 列表
  * 采用链表结构是因为跟方便排序插入，有序遍历
  * @return
  */
 static linked_t *unhandled_new(closure_t *c) {
-    linked_t *unhandled = linked_new();
-    table_t *exists = table_new();
     // 遍历所有变量,根据 interval from 进行排序
+    interval_t **items = malloc(sizeof(interval_t *) * (c->var_defs->count + 1));
     for (int i = 0; i < c->var_defs->count; ++i) {
-        lir_var_t *var = c->var_defs->take[i];
-        if (table_exist(exists, var->ident)) {
-            assertf(false, "duplicate var %s register interval", var->ident);
-        }
-
-        interval_t *item = table_get(c->interval_table, var->ident);
-        assert(item);
-
-        table_set(exists, var->ident, var);
-
-        sort_to_unhandled(unhandled, item);
+        items[i] = interval_of(c, c->var_defs->take[i]);
+        assert(items[i]);
     }
+    qsort(items, c->var_defs->count, sizeof(interval_t *), unhandled_compare);
 
+    linked_t *unhandled = linked_new();
+    for (int i = 0; i < c->var_defs->count; ++i) {
+        linked_push(unhandled, items[i]);
+    }
+    free(items);
     return unhandled;
 }
 
@@ -37,8 +46,7 @@ static linked_t *inactive_new(closure_t *c) {
 
     // 遍历所有固定寄存器生成 fixed_interval
     for (int i = 1; i < alloc_reg_count(); ++i) {
-        reg_t *reg = alloc_regs[i];
-        interval_t *interval = table_get(c->interval_table, reg->name);
+        interval_t *interval = c->reg_intervals[i];
         assert(interval && "physic reg interval not found");
 
         // 如果一个物理寄存器从未被使用过,就没有 ranges
@@ -592,10 +600,7 @@ void sort_to_unhandled(linked_t *unhandled, interval_t *to) {
 
     linked_node *current = linked_first(unhandled);
     while (current->value != NULL) {
-        interval_t *existing = current->value;
-        if (existing->first_range->from > to->first_range->from ||
-            (existing->first_range->from == to->first_range->from &&
-             existing->index < to->index)) {
+        if (unhandled_before(to, current->value)) {
             break;
         }
         current = current->succ;

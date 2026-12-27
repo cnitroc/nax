@@ -7,6 +7,17 @@
 #include "utils/stack.h"
 
 
+static void interval_set(closure_t *c, lir_var_t *var, interval_t *interval) {
+    uint32_t id = lir_var_id(c, var);
+    if (id >= c->intervals_cap) {
+        uint32_t cap = max(id, c->var_count) * 2;
+        c->intervals = realloc(c->intervals, cap * sizeof(interval_t *));
+        memset(c->intervals + c->intervals_cap, 0, (cap - c->intervals_cap) * sizeof(interval_t *));
+        c->intervals_cap = cap;
+    }
+    c->intervals[id] = interval;
+}
+
 static bool interval_has_use_pos(interval_t *i, int op_id) {
     LINKED_FOR(i->use_pos_list) {
         use_pos_t *pos = LINKED_VALUE();
@@ -399,12 +410,12 @@ static interval_t *interval_new_child(closure_t *c, interval_t *i) {
 
         child->var = var;
         child->remat_ops = i->remat_ops; // 继承 remat_ops
-        table_set(c->interval_table, var->ident, child);
+        interval_set(c, var, child);
     } else {
         assert(parent->fixed);
         child->fixed = parent->fixed;
         child->assigned = parent->assigned;
-        table_set(c->interval_table, alloc_regs[child->assigned]->name, child);
+        c->reg_intervals[child->assigned] = child;
     }
 
     child->parent = parent;
@@ -437,6 +448,35 @@ static bool resolve_blocked(int8_t *block_regs, interval_t *from, interval_t *to
     }
 
     return true;
+}
+
+/**
+ * The first op of block whose id is greater than id, NULL for none. The ids of a block only grow, so it is the first
+ * op numbered after id or one the allocator inserted before that one
+ */
+static linked_node *op_node_after(closure_t *c, basic_block_t *block, int id) {
+    if (!c->op_nodes) {
+        int count = OP(((basic_block_t *) c->blocks->take[c->blocks->count - 1])->last_op)->id + 1;
+        c->op_nodes = mallocz(sizeof(linked_node *) * count);
+        c->op_nodes_count = count;
+        for (int i = 0; i < c->blocks->count; ++i) {
+            basic_block_t *b = c->blocks->take[i];
+            int next = OP(linked_first(b->operations))->id; // the ids up to it have their op
+            LINKED_FOR(b->operations) {
+                for (; next < OP(LINKED_NODE())->id; ++next) {
+                    c->op_nodes[next] = LINKED_NODE();
+                }
+            }
+        }
+    }
+    if (id < OP(linked_first(block->operations))->id) {
+        return linked_first(block->operations);
+    }
+    linked_node *node = id < c->op_nodes_count ? c->op_nodes[id] : NULL;
+    while (node && node->prev && OP(node->prev)->id > id) {
+        node = node->prev;
+    }
+    return node;
 }
 
 /**
@@ -474,15 +514,11 @@ static void insert_remat_ops_after(basic_block_t *block, linked_node *at, int in
 /**
  * 为 is_const_float 的 interval 插入重物化指令，插在 id 为 insert_id 的指令的最后方
  */
-static void insert_remat_ops(basic_block_t *block, int insert_id, interval_t *interval, lir_operand_t *output) {
-    LINKED_FOR(block->operations) {
-        lir_op_t *op = LINKED_VALUE();
-        if (op->id > insert_id) {
-            insert_remat_ops_after(block, LINKED_NODE()->prev, insert_id, interval, output);
-            return;
-        }
-    }
-    assertf(false, "id=%d notfound in block=%s", insert_id, block->name);
+static void insert_remat_ops(closure_t *c, basic_block_t *block, int insert_id, interval_t *interval,
+                             lir_operand_t *output) {
+    linked_node *node = op_node_after(c, block, insert_id);
+    assertf(node, "id=%d notfound in block=%s", insert_id, block->name);
+    insert_remat_ops_after(block, node->prev, insert_id, interval, output);
 }
 
 /**
@@ -492,63 +528,63 @@ static void insert_remat_ops(basic_block_t *block, int insert_id, interval_t *in
  * @param src_i
  * @param dst_i
  */
-static void block_insert_mov(basic_block_t *block, int insert_id, interval_t *src_i, interval_t *dst_i, bool imm_replace,
-                             uint8_t resolve_char) {
-    LINKED_FOR(block->operations) {
-        lir_op_t *op = LINKED_VALUE();
-        if (op->id <= insert_id) {
-            continue;
-        }
+static void block_insert_mov(closure_t *c, basic_block_t *block, int insert_id, interval_t *src_i, interval_t *dst_i,
+                             bool imm_replace, uint8_t resolve_char) {
+    // 此时 op->id 大于目标 id, 只要 insert 到 op->id 的前面就行，op->id 的前面也是相同 insert id 的最后方。
+    linked_node *node = op_node_after(c, block, insert_id);
+    assertf(node, "id=%d notfound in block=%s", insert_id, block->name);
+    assert(OP(node)->code != LIR_OPCODE_LABEL);
 
-        // 此时 op->id 大于目标 id, 只要 insert 到 op->id 的前面就行，op->id 的前面也是相同 insert id 的最后方。
-        if (op->code == LIR_OPCODE_LABEL) {
-            assert(false);
-        }
-
-
-        // last->id < id < op->id
-        lir_operand_t *dst = operand_new(LIR_OPERAND_VAR, dst_i->var);
-        lir_operand_t *src = operand_new(LIR_OPERAND_VAR, src_i->var);
-        if (imm_replace) {
-            var_replace(dst, dst_i);
-            var_replace(src, src_i);
-        }
-
-        lir_op_t *mov_op = lir_op_move(dst, src);
-        mov_op->id = insert_id;
-        mov_op->resolve_char = resolve_char;
-        mov_op->move_from = src_i->parent ? src_i->parent : src_i;
-        mov_op->move_to = dst_i->parent ? dst_i->parent : dst_i;
-
-        bool is_first = block->first_op == LINKED_NODE();
-        linked_insert_before(block->operations, LINKED_NODE(), mov_op);
-        if (is_first) {
-            block->first_op = LINKED_NODE()->prev;
-        }
-        return;
+    // last->id < id < op->id
+    lir_operand_t *dst = operand_new(LIR_OPERAND_VAR, dst_i->var);
+    lir_operand_t *src = operand_new(LIR_OPERAND_VAR, src_i->var);
+    if (imm_replace) {
+        var_replace(dst, dst_i);
+        var_replace(src, src_i);
     }
-    assertf(false, "id=%v notfound in block=%s", insert_id, block->name);
+
+    lir_op_t *mov_op = lir_op_move(dst, src);
+    mov_op->id = insert_id;
+    mov_op->resolve_char = resolve_char;
+    mov_op->move_from = src_i->parent ? src_i->parent : src_i;
+    mov_op->move_to = dst_i->parent ? dst_i->parent : dst_i;
+
+    bool is_first = block->first_op == node;
+    linked_insert_before(block->operations, node, mov_op);
+    if (is_first) {
+        block->first_op = node->prev;
+    }
+}
+
+// the index of the last block whose label is not after position: label ids grow with the block order
+static int block_at_position(closure_t *c, int position) {
+    int low = 0;
+    int high = c->blocks->count - 1;
+    while (low < high) {
+        int mid = low + (high - low + 1) / 2;
+        basic_block_t *b = c->blocks->take[mid];
+        if (OP(linked_first(b->operations))->id <= position) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    return low;
 }
 
 static void closure_insert_mov(closure_t *c, int insert_id, interval_t *src_i, interval_t *dst_i) {
-    // 正序遍历 block, 这里存在一个边界，应该插在前面，还是插在后面的问题
-    SLICE_FOR(c->blocks) {
-        basic_block_t *block = SLICE_VALUE(c->blocks);
-        lir_op_t *first = linked_first(block->operations)->value;
-        lir_op_t *last = OP(block->last_op);
-        if (first->id <= insert_id && insert_id < last->id) {
-            assert(first->id != insert_id);
-            block_insert_mov(block, insert_id, src_i, dst_i, false, '~');
-            return;
-        }
-    }
-    assertf(false, "closure=%s cannot find insert id=%d position", c->fndef->symbol_name, insert_id);
+    // 这里存在一个边界，应该插在前面，还是插在后面的问题
+    basic_block_t *block = c->blocks->take[block_at_position(c, insert_id)];
+    assertf(insert_id < OP(block->last_op)->id, "closure=%s cannot find insert id=%d position", c->fndef->symbol_name,
+            insert_id);
+    assert(OP(linked_first(block->operations))->id != insert_id);
+    block_insert_mov(c, block, insert_id, src_i, dst_i, false, '~');
 }
 
 static interval_t *operand_interval(closure_t *c, lir_operand_t *operand) {
     if (operand->assert_type == LIR_OPERAND_VAR) {
         lir_var_t *var = operand->value;
-        interval_t *interval = table_get(c->interval_table, var->ident);
+        interval_t *interval = interval_of(c, var);
         assertf(interval, "closure=%s var=%s has no interval", c->linkident, var->ident);
         return interval;
     }
@@ -559,7 +595,7 @@ static interval_t *operand_interval(closure_t *c, lir_operand_t *operand) {
             return NULL;
         }
 
-        interval_t *interval = table_get(c->interval_table, reg->name);
+        interval_t *interval = c->reg_intervals[reg->alloc_id];
         assert(interval);
         return interval;
     }
@@ -623,6 +659,41 @@ slice_t *interval_block_order(closure_t *c) {
     return old_blocks;
 }
 
+// the vars live at a point of interval_build, in the order they got there
+typedef struct {
+    slice_t *vars; // NULL in place of one that is gone, until lives_end
+    var_map_t *at; // the index in vars + 1
+} lives_t;
+
+static void lives_add(lives_t *lives, lir_var_t *var) {
+    void **at = var_map_at(lives->at, var);
+    if (!*at) {
+        slice_push(lives->vars, var);
+        *at = (void *) (intptr_t) lives->vars->count;
+    }
+}
+
+static void lives_remove(lives_t *lives, lir_var_t *var) {
+    void **at = var_map_at(lives->at, var);
+    if (*at) {
+        lives->vars->take[(intptr_t) *at - 1] = NULL;
+        *at = NULL;
+    }
+}
+
+// vars holds the live vars alone, and at is empty for the next block
+static void lives_end(lives_t *lives) {
+    int count = 0;
+    for (int i = 0; i < lives->vars->count; ++i) {
+        lir_var_t *var = lives->vars->take[i];
+        if (var) {
+            var_map_set(lives->at, var, NULL);
+            lives->vars->take[count++] = var;
+        }
+    }
+    lives->vars->count = count;
+}
+
 /**
  * 此处的 live 是 live in 的简化形态，只是临时使用，后续的 resolve_data_flow 虽然使用了，但是可能会有问题
  */
@@ -639,7 +710,8 @@ void interval_build(closure_t *c) {
         // a register lives from where it is written to where it is read, across blocks like a var
         interval->var = NEW(lir_var_t);
         interval->var->ident = reg->name;
-        table_set(c->interval_table, reg->name, interval);
+        interval_set(c, interval->var, interval);
+        c->reg_intervals[reg_id] = interval;
     }
 
     // new interval for all virtual registers in closure
@@ -656,22 +728,25 @@ void interval_build(closure_t *c) {
 
         if (var->must_hint != NULL) {
             reg_t *reg = covert_alloc_reg(var->must_hint);
-            //            interval_t *hint_interval = table_get(c->interval_table, reg->name);
+            //            interval_t *hint_interval = c->reg_intervals[reg->alloc_id];
             //            assert(hint_interval && hint_interval->fixed);
             //            interval->reg_hint = hint_interval;
             // The special type var can directly allocate the register id.
             interval->assigned = reg->alloc_id;
         }
 
-        table_set(c->interval_table, var->ident, interval);
+        interval_set(c, var, interval);
     }
 
+    lives_t lives_at = {.at = var_map_new(c)};
+    var_map_t *has = var_map_new(c); // the last has_mark whose block had the var live in
+    int has_mark = 0;
     // 倒序遍历顺序基本块基本块
     for (int i = c->blocks->count - 1; i >= 0; --i) {
         basic_block_t *block = c->blocks->take[i];
         // 计算当前 block 的 lives
         slice_t *lives = slice_new();
-        table_t *live_table = table_new();
+        lives_at.vars = lives;
 
         // 1. calc lives in = union of successor.liveIn for each successor of b
         for (int j = 0; j < block->succs->count; ++j) {
@@ -679,7 +754,7 @@ void interval_build(closure_t *c) {
             for (int k = 0; k < succ->alloc_live_in->count; ++k) {
                 lir_var_t *var = succ->alloc_live_in->take[k];
                 // 同时添加到 table 和 lives 中
-                live_add(live_table, lives, var);
+                lives_add(&lives_at, var);
             }
         }
 
@@ -692,7 +767,7 @@ void interval_build(closure_t *c) {
                 lir_op_t *phi_op = OP(current);
                 lir_var_t *var = ssa_phi_body_of(phi_op->first->value, succ_block->preds, block);
 
-                live_add(live_table, lives, var);
+                lives_add(&lives_at, var);
 
                 current = current->succ;
             }
@@ -706,7 +781,7 @@ void interval_build(closure_t *c) {
         // 后续遇到 def 时会缩减长度， add_range 会对 range 进行合并,上面的 +2 是合并的基础
         for (int k = 0; k < lives->count; ++k) {
             lir_var_t *var = lives->take[k];
-            interval_t *interval = table_get(c->interval_table, var->ident);
+            interval_t *interval = interval_of(c, var);
             interval_add_range(c, interval, block_from, block_to);
             //            debug_interval_var(interval, "lives_add_all_block_range");
         }
@@ -743,7 +818,7 @@ void interval_build(closure_t *c) {
                     if (keep_callee_saved && (reg->flag & FLAG(LIR_FLAG_CALLEE_SAVED))) {
                         continue;
                     }
-                    interval_t *fixed_interval = table_get(c->interval_table, reg->name);
+                    interval_t *fixed_interval = c->reg_intervals[j];
                     assert(fixed_interval);
 
                     interval_add_range(c, fixed_interval, op->id, op->id + 1);
@@ -790,7 +865,7 @@ void interval_build(closure_t *c) {
                     }
                 }
 
-                live_remove(live_table, lives, interval->var);
+                lives_remove(&lives_at, interval->var);
                 if (!interval->fixed) {
                     assertf(operand->assert_type == LIR_OPERAND_VAR, "only var has use positions");
                     interval_add_use_pos(c, interval, op->id, alloc_kind_of_def(c, op, operand->value));
@@ -816,7 +891,7 @@ void interval_build(closure_t *c) {
 
                 // phi body 一定是在当前 block 的起始位置,上面已经进行了特殊处理 merge live，所以这里不需要添加 live
                 // 在当前块中使用，但是没有在当前块中定义，则必定是入口活跃的
-                live_add(live_table, lives, interval->var);
+                lives_add(&lives_at, interval->var);
                 if (!interval->fixed) {
                     assertf(operand->assert_type == LIR_OPERAND_VAR, "only var has use positions");
                     interval_add_use_pos(c, interval, op->id, alloc_kind_of_use(c, op, operand->value));
@@ -832,9 +907,10 @@ void interval_build(closure_t *c) {
             lir_op_t *op = OP(current);
 
             lir_var_t *var = op->output->value;
-            live_remove(live_table, lives, var);
+            lives_remove(&lives_at, var);
             current = current->succ;
         }
+        lives_end(&lives_at);
 
         /**
          * 由于采取了倒序遍历的方式，loop end 已经被遍历过了，但是 header 却还没有被处理。
@@ -846,7 +922,7 @@ void interval_build(closure_t *c) {
                 for (int k = 0; k < lives->count; ++k) {
                     // 在循环头中定义的变量添加跨越整个循环的生命周期
                     lir_var_t *var = lives->take[k];
-                    interval_t *interval = table_get(c->interval_table, var->ident);
+                    interval_t *interval = interval_of(c, var);
                     interval_add_range(c, interval, block_from, OP(end->last_op)->id + 2);
                     //                    debug_interval_var(interval, "loop header add");
                 }
@@ -866,17 +942,17 @@ void interval_build(closure_t *c) {
                 if (inner == block || !inner->alloc_live_in || !inner->loop.index_map[loop_index]) {
                     continue;
                 }
-                table_t *has = table_new();
+                has_mark++;
                 for (int k = 0; k < inner->alloc_live_in->count; ++k) {
-                    table_set(has, ((lir_var_t *) inner->alloc_live_in->take[k])->ident, inner);
+                    var_map_set(has, inner->alloc_live_in->take[k], (void *) (intptr_t) has_mark);
                 }
                 for (int k = 0; k < lives->count; ++k) {
                     lir_var_t *var = lives->take[k];
-                    if (table_set(has, var->ident, inner)) {
+                    if (var_map_count(has, var) != has_mark) {
+                        var_map_set(has, var, (void *) (intptr_t) has_mark);
                         slice_push(inner->alloc_live_in, var);
                     }
                 }
-                table_free(has);
             }
         }
     }
@@ -1151,24 +1227,18 @@ END:
  */
 int interval_find_optimal_split_pos(closure_t *c, interval_t *current, int before) {
     // 如果 before 是对应的 op_id 是 label，则直接选择 before, before - 1 是一个无法使用的中间地带
-    for (int i = c->blocks->count - 1; i >= 0; --i) {
-        basic_block_t *b = c->blocks->take[i];
-        lir_op_t *label_op = linked_first(b->operations)->value;
-        // assert(label_op->id != before);
-
-        // 计算交集的时候刻意避免了 before = label 的位置
-        // 在 before 之前找到一个合适的位置进行溢出。这里直接向前推断到, 假如 label = 10, before = 11, 此时只能插入到更加前面。
-        if (label_op->id == before || label_op->id == (before - 1)) {
-            assert(i > 0);
-            b = c->blocks->take[i - 1];
-
-
-            if (b->succs->count == 1) {
-                return OP(b->last_op)->id - 1; // 插入在 branch 之前即可
-            } else {
-                assert(b->succs->count == 2); // 存在两个 branch 语句，所以需要 - 3
-                return OP(b->last_op)->id - 3;
-            }
+    // 计算交集的时候刻意避免了 before = label 的位置
+    // 在 before 之前找到一个合适的位置进行溢出。这里直接向前推断到, 假如 label = 10, before = 11, 此时只能插入到更加前面。
+    int before_block = block_at_position(c, before);
+    int before_label = OP(linked_first(((basic_block_t *) c->blocks->take[before_block])->operations))->id;
+    if (before_label == before || before_label == before - 1) {
+        assert(before_block > 0);
+        basic_block_t *b = c->blocks->take[before_block - 1];
+        if (b->succs->count == 1) {
+            return OP(b->last_op)->id - 1; // 插入在 branch 之前即可
+        } else {
+            assert(b->succs->count == 2); // 存在两个 branch 语句，所以需要 - 3
+            return OP(b->last_op)->id - 3;
         }
     }
 
@@ -1191,78 +1261,74 @@ int interval_find_optimal_split_pos(closure_t *c, interval_t *current, int befor
         }
     }
 
-    for (int i = c->blocks->count - 1; i >= 0; --i) {
-        basic_block_t *b = c->blocks->take[i];
-        lir_op_t *label_op = linked_first(b->operations)->value;
-        int block_end = OP(b->last_op)->id;
+    // 找到 id 所在的 block
+    int i = block_at_position(c, id);
+    basic_block_t *b = c->blocks->take[i];
+    if (id > OP(b->last_op)->id) {
+        return id;
+    }
 
-        // 找到 id 所在的 block
-        if (label_op->id <= id && id <= block_end) {
-            // 如果该 block 不在循环中，直接使用默认 id
-            if (b->loop.depth == 0) {
-                return id;
-            }
+    // 如果该 block 不在循环中，直接使用默认 id
+    if (b->loop.depth == 0) {
+        return id;
+    }
 
-            // 如果循环中存在 call 指令导致 break 所有寄存器，则没有必要进行循环提取操作
-            int8_t loop_index = b->loop.index;
-            if (loop_index >= 0 && !current->is_const_float) { // const_float 依旧提取到循环的外部
-                basic_block_t *header = c->loop_headers->take[loop_index];
-                if (header->loop.has_call) {
-                    return id;
-                }
-            }
-
-            // 默认切分点在循环中，尝试在 last_use 之后、before 之前找到一个循环外的位置
-            // else the block of the least loop depth there, so that the move runs once an iteration of an outer loop
-            // and not once an iteration of the inner one
-            int best = id;
-            uint8_t best_depth = b->loop.depth;
-            for (int j = i; j >= 0; --j) {
-                basic_block_t *candidate = c->blocks->take[j];
-                // 跳过循环内的 block
-                if (candidate->loop.depth >= best_depth) {
-                    continue;
-                }
-
-                int candidate_end = OP(candidate->last_op)->id;
-                lir_op_t *candidate_label = linked_first(candidate->operations)->value;
-
-                // 检查候选 block 是否在有效范围内 [last_use, before)
-                if (candidate_end <= last_use) {
-                    // 候选 block 在 last_use 之前，无效
-                    continue;
-                }
-                if (candidate_label->id >= before) {
-                    // 候选 block 在 before 之后，无效
-                    continue;
-                }
-
-                // 找到一个循环外的有效 block，计算切分位置
-                int split_pos;
-                if (candidate->succs->count == 1) {
-                    split_pos = candidate_end - 1; // 插入在 branch 之前
-                } else if (candidate->succs->count == 2) {
-                    split_pos = candidate_end - 3; // 存在两个 branch 语句
-                } else {
-                    continue; // a block that returns
-                }
-
-                // 确保切分位置在有效范围内
-                if (split_pos > last_use && split_pos < before) {
-                    if (candidate->loop.depth == 0) {
-                        return split_pos;
-                    }
-                    best = split_pos;
-                    best_depth = candidate->loop.depth;
-                }
-            }
-
-            // 没有找到循环外的有效位置，使用默认 id
-            return best;
+    // 如果循环中存在 call 指令导致 break 所有寄存器，则没有必要进行循环提取操作
+    int8_t loop_index = b->loop.index;
+    if (loop_index >= 0 && !current->is_const_float) { // const_float 依旧提取到循环的外部
+        basic_block_t *header = c->loop_headers->take[loop_index];
+        if (header->loop.has_call) {
+            return id;
         }
     }
 
-    return id;
+    // 默认切分点在循环中，尝试在 last_use 之后、before 之前找到一个循环外的位置
+    // else the block of the least loop depth there, so that the move runs once an iteration of an outer loop
+    // and not once an iteration of the inner one
+    int best = id;
+    uint8_t best_depth = b->loop.depth;
+    for (int j = i; j >= 0; --j) {
+        basic_block_t *candidate = c->blocks->take[j];
+        // 跳过循环内的 block
+        if (candidate->loop.depth >= best_depth) {
+            continue;
+        }
+
+        int candidate_end = OP(candidate->last_op)->id;
+        lir_op_t *candidate_label = linked_first(candidate->operations)->value;
+
+        // 检查候选 block 是否在有效范围内 [last_use, before)
+        if (candidate_end <= last_use) {
+            // 候选 block 在 last_use 之前，无效, and so are those before it
+            break;
+        }
+        if (candidate_label->id >= before) {
+            // 候选 block 在 before 之后，无效
+            continue;
+        }
+
+        // 找到一个循环外的有效 block，计算切分位置
+        int split_pos;
+        if (candidate->succs->count == 1) {
+            split_pos = candidate_end - 1; // 插入在 branch 之前
+        } else if (candidate->succs->count == 2) {
+            split_pos = candidate_end - 3; // 存在两个 branch 语句
+        } else {
+            continue; // a block that returns
+        }
+
+        // 确保切分位置在有效范围内
+        if (split_pos > last_use && split_pos < before) {
+            if (candidate->loop.depth == 0) {
+                return split_pos;
+            }
+            best = split_pos;
+            best_depth = candidate->loop.depth;
+        }
+    }
+
+    // 没有找到循环外的有效位置，使用默认 id
+    return best;
 }
 
 /**
@@ -1563,12 +1629,12 @@ static uint64_t interval_taken_at(closure_t *c, int id) {
         c->reg_taken = mallocz(sizeof(uint64_t) * count);
 
         for (int reg_id = 1; reg_id < alloc_reg_count(); ++reg_id) {
-            taken_mark(c, table_get(c->interval_table, alloc_regs[reg_id]->name), reg_id);
+            taken_mark(c, c->reg_intervals[reg_id], reg_id);
         }
 
         for (int j = 0; j < c->var_defs->count; ++j) {
             lir_var_t *var = c->var_defs->take[j];
-            interval_t *parent = table_get(c->interval_table, var->ident);
+            interval_t *parent = interval_of(c, var);
             interval_t *i = parent;
             linked_node *child = linked_first(parent->children);
             while (i) {
@@ -1779,6 +1845,9 @@ use_pos_t *interval_must_stack_pos(interval_t *i) {
  * @param c
  */
 void resolve_data_flow(closure_t *c) {
+    var_map_t *seen = var_map_new(c); // the last edge that had the var in live_in
+    var_map_t *used = var_map_new(c); // the last edge whose first op reads the var
+    intptr_t edge = 0;
     SLICE_FOR(c->blocks) {
         basic_block_t *from = SLICE_VALUE(c->blocks);
         for (int i = 0; i < from->succs->count; ++i) {
@@ -1791,19 +1860,26 @@ void resolve_data_flow(closure_t *c) {
                     .insert_id = 0,
             };
 
+            edge++;
             slice_t *live_in = slice_new();
-            table_t *live_table = table_new();
-
-            for (int j = 0; j < to->ssa_live_in->count; ++j) {
-                lir_var_t *var = to->ssa_live_in->take[j];
-                live_add(live_table, live_in, var);
+            slice_t *lists[2] = {to->ssa_live_in, to->alloc_live_in};
+            for (int k = 0; k < 2; ++k) {
+                for (int j = 0; j < lists[k]->count; ++j) {
+                    lir_var_t *var = lists[k]->take[j];
+                    if (var_map_count(seen, var) != edge) {
+                        var_map_set(seen, var, (void *) edge);
+                        slice_push(live_in, var);
+                    }
+                }
             }
 
-            for (int j = 0; j < to->alloc_live_in->count; ++j) {
-                lir_var_t *var = to->alloc_live_in->take[j];
-                live_add(live_table, live_in, var);
+            slice_t *vars = extract_var_operands(to->first_op->value, LIR_FLAG_USE | LIR_FLAG_DEF);
+            for (int k = 0; k < vars->count; ++k) {
+                lir_var_t *var = vars->take[k];
+                if (var->flag & FLAG(LIR_FLAG_USE)) {
+                    var_map_set(used, var, (void *) edge);
+                }
             }
-
 
             // to 入口活跃则可能存在对同一个变量在进入到当前块之前就已经存在了，所以可能会进行 spill/reload
             // for each interval it live at begin of successor do ? 怎么拿这样的 interval? 最简单办法是通过 live
@@ -1811,10 +1887,14 @@ void resolve_data_flow(closure_t *c) {
             // 所以这里的 var 对应的 interval 可以无法找到和 form 对应的 interval, 只是直接跳过即可
             for (int j = 0; j < live_in->count; ++j) {
                 lir_var_t *var = live_in->take[j];
-                interval_t *parent_interval = table_get(c->interval_table, var->ident);
+                interval_t *parent_interval = interval_of(c, var);
 
                 // phi 导致原始 live_in 存在未命名的 interval, 直接跳过就行
                 if (!parent_interval) {
+                    continue;
+                }
+                // in one place all its life
+                if (linked_empty(parent_interval->children) && (parent_interval->assigned || parent_interval->spilled)) {
                     continue;
                 }
 
@@ -1826,14 +1906,7 @@ void resolve_data_flow(closure_t *c) {
 
                 //  如果 live var interval 刚好是在 to->first_op 中到 use 作为声明周期到则需要特殊处理
                 // from->last_op 不需要担心这个问题，其总是 branch op
-                bool is_use = false;
-                slice_t *vars = extract_var_operands(to->first_op->value, LIR_FLAG_USE | LIR_FLAG_DEF);
-                for (int k = 0; k < vars->count; ++k) {
-                    lir_var_t *temp_var = vars->take[k];
-                    if (str_equal(temp_var->ident, var->ident) && temp_var->flag & FLAG(LIR_FLAG_USE)) {
-                        is_use = true;
-                    }
-                }
+                bool is_use = var_map_count(used, var) == edge;
 
                 lir_op_t *first_op = OP(linked_first(to->operations));
                 interval_t *to_interval = _interval_child_at(parent_interval, first_op->id, is_use);
@@ -1858,13 +1931,13 @@ void resolve_data_flow(closure_t *c) {
                 //  to phi.inputOf(pred def) will is from interval
                 // TODO ssa body constant handle
                 lir_var_t *var = ssa_phi_body_of(to_op->first->value, to->preds, from);
-                interval_t *form_parent_interval = table_get(c->interval_table, var->ident);
+                interval_t *form_parent_interval = interval_of(c, var);
                 assert(form_parent_interval);
                 interval_t *from_interval = _interval_child_at(form_parent_interval, OP(from->last_op)->id, false);
                 assert(from_interval);
 
                 lir_var_t *def = to_op->output->value; // result must assign reg
-                interval_t *to_parent_interval = table_get(c->interval_table, def->ident);
+                interval_t *to_parent_interval = interval_of(c, def);
                 assert(to_parent_interval);
                 interval_t *to_interval = _interval_child_at(to_parent_interval, to_op->id, false);
                 assert(to_interval);
@@ -1947,11 +2020,11 @@ void resolve_mappings(closure_t *c, resolver_t *r) {
                     // 执行重物化逻辑
                     lir_operand_t *output = operand_new(LIR_OPERAND_VAR, to->var);
                     var_replace(output, to);
-                    insert_remat_ops(r->insert_block, r->insert_id, from, output);
+                    insert_remat_ops(c, r->insert_block, r->insert_id, from, output);
                 }
             } else {
                 // imm replace 是必须的，否则在 insert_id 部分存在识别空洞无法在 replace_virtual_register 正确进行识别。
-                block_insert_mov(r->insert_block, r->insert_id, from, to, true, '!');
+                block_insert_mov(c, r->insert_block, r->insert_id, from, to, true, '!');
             }
 
             if (from->assigned && !remat_value(from)) {
@@ -1973,7 +2046,7 @@ void resolve_mappings(closure_t *c, resolver_t *r) {
             interval_spill_slot(c, spill_child);
 
             // insert mov
-            block_insert_mov(r->insert_block, r->insert_id, from, spill_child, true, '!');
+            block_insert_mov(c, r->insert_block, r->insert_id, from, spill_child, true, '!');
 
             // from update
             r->from_list->take[spill_candidate] = spill_child;
@@ -2297,7 +2370,7 @@ static interval_t *operand_child_at(interval_t *parent, lir_op_t *op, lir_var_t 
 
 typedef struct {
     closure_t *c;
-    table_t *index_of; // var ident -> 1 + bit of the var, for a var with a frame slot
+    var_map_t *index_of; // 1 + bit of the var, for a var with a frame slot
     int words;
 } spill_vars_t;
 
@@ -2305,8 +2378,7 @@ static int spill_var_bit(spill_vars_t *v, interval_t *parent) {
     if (!parent || !parent->var) {
         return -1;
     }
-    void *found = table_get(v->index_of, parent->var->ident);
-    return found ? (int) (intptr_t) found - 1 : -1;
+    return (int) var_map_count(v->index_of, parent->var) - 1;
 }
 
 static bool spill_operand_on_stack(interval_t *parent, lir_op_t *op, lir_operand_t *operand) {
@@ -2355,7 +2427,7 @@ static bool spill_slot_effect(spill_vars_t *v, lir_op_t *op, uint64_t *state, bo
     for (int i = 0; i < defs->count; ++i) {
         lir_operand_t *operand = defs->take[i];
         lir_var_t *var = operand->value;
-        interval_t *parent = table_get(v->c->interval_table, var->ident);
+        interval_t *parent = interval_of(v->c, var);
         if (parent && parent->parent) {
             parent = parent->parent;
         }
@@ -2377,15 +2449,15 @@ static bool spill_slot_effect(spill_vars_t *v, lir_op_t *op, uint64_t *state, bo
  * reloaded across a loop or around a call is stored once after its definition, not at every split
  */
 void remove_redundant_spill_stores(closure_t *c) {
-    spill_vars_t v = {.c = c, .index_of = table_new(), .words = 0};
+    spill_vars_t v = {.c = c, .index_of = var_map_new(c), .words = 0};
     int count = 0;
     for (int i = 0; i < c->var_defs->count; ++i) {
         lir_var_t *var = c->var_defs->take[i];
-        interval_t *parent = table_get(c->interval_table, var->ident);
+        interval_t *parent = interval_of(c, var);
         if (!parent || parent->is_const_float || !parent->stack_slot || *parent->stack_slot == 0) {
             continue;
         }
-        table_set(v.index_of, var->ident, (void *) (intptr_t) (++count));
+        var_map_set(v.index_of, var, (void *) (intptr_t) (++count));
     }
     if (count == 0) {
         return;
@@ -2472,7 +2544,7 @@ void replace_virtual_register(closure_t *c) {
             for (int j = 0; j < var_operands->count; ++j) {
                 lir_operand_t *operand = var_operands->take[j];
                 lir_var_t *var = operand->value;
-                interval_t *parent = table_get(c->interval_table, var->ident);
+                interval_t *parent = interval_of(c, var);
                 if (parent->parent) {
                     parent = parent->parent;
                 }
